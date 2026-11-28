@@ -516,3 +516,63 @@ def all_channel_analytics(request: Request):
         "channels": results,
         "combined_totals": totals
     }
+
+
+@app.get("/channel-daily-analytics/{channel_id}")
+def channel_daily_analytics(channel_id: str, request: Request):
+    """Retrieve daily views and watch time for a channel."""
+    require_admin(request)
+
+    from datetime import date, timedelta
+
+    conn = db()
+    row = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    creds = get_channel_credentials(channel_id)
+
+    analytics = build(
+        "youtubeAnalytics",
+        "v2",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    end_date = date.today() - timedelta(days=2)
+    start_date = end_date - timedelta(days=27)
+
+    response = analytics.reports().query(
+        ids="channel==MINE",
+        startDate=start_date.isoformat(),
+        endDate=end_date.isoformat(),
+        metrics="views,estimatedMinutesWatched,subscribersGained",
+        dimensions="day",
+        sort="day"
+    ).execute()
+
+    daily_results = []
+
+    for item in response.get("rows", []):
+        daily_results.append({
+            "date": item[0],
+            "views": int(item[1]),
+            "watch_time_minutes": int(item[2]),
+            "subscribers_gained": int(item[3])
+        })
+
+    return {
+        "channel_id": channel_id,
+        "channel_title": row[0],
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat()
+        },
+        "daily_results": daily_results
+    }
+
