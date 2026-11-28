@@ -781,69 +781,91 @@ def channel_comments(channel_id: str, request: Request):
         )
 
 
-@app.get("/comment-replies/{comment_id}")
-def comment_replies(comment_id: str, request: Request):
-    """Retrieve replies to a specific YouTube comment."""
+
+@app.get("/comment-replies/{channel_id}/{comment_id}")
+def comment_replies(
+    channel_id: str,
+    comment_id: str,
+    request: Request
+):
+    """Retrieve replies for a comment belonging to a connected channel."""
     require_admin(request)
 
-    # Verify the comment belongs to a connected channel.
     conn = db()
-    channels = conn.execute(
-        "SELECT channel_id, channel_title FROM channel_tokens"
-    ).fetchall()
+    row = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
     conn.close()
 
-    creds = None
-    channel_title = None
-
-    for channel_id, title in channels:
-        try:
-            candidate_creds = get_channel_credentials(channel_id)
-
-            youtube = build(
-                "youtube",
-                "v3",
-                credentials=candidate_creds,
-                cache_discovery=False
-            )
-
-            result = youtube.comments().list(
-                part="snippet",
-                parentId=comment_id,
-                maxResults=100,
-                textFormat="plainText"
-            ).execute()
-
-            creds = candidate_creds
-            channel_title = title
-            replies = result.get("items", [])
-            break
-
-        except Exception:
-            continue
-
-    if creds is None:
+    if not row:
         raise HTTPException(
             status_code=404,
-            detail="Comment not found or inaccessible."
+            detail="Channel not found."
         )
 
-    formatted_replies = []
+    creds = get_channel_credentials(channel_id)
 
-    for reply in replies:
-        snippet = reply.get("snippet", {})
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=creds,
+        cache_discovery=False
+    )
 
-        formatted_replies.append({
-            "reply_id": reply.get("id"),
-            "author": snippet.get("authorDisplayName"),
-            "text": snippet.get("textDisplay"),
-            "published_at": snippet.get("publishedAt"),
-            "like_count": snippet.get("likeCount", 0)
-        })
+    try:
+        # Verify the parent comment belongs to the specified channel.
+        parent = youtube.comments().list(
+            part="snippet",
+            id=comment_id
+        ).execute()
 
-    return {
-        "channel_title": channel_title,
-        "parent_comment_id": comment_id,
-        "total_replies_returned": len(formatted_replies),
-        "replies": formatted_replies
-    }
+        if not parent.get("items"):
+            raise HTTPException(
+                status_code=404,
+                detail="Comment not found."
+            )
+
+        parent_snippet = parent["items"][0]["snippet"]
+
+        if parent_snippet.get("channelId") != channel_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Comment does not belong to this channel."
+            )
+
+        response = youtube.comments().list(
+            part="snippet",
+            parentId=comment_id,
+            maxResults=100,
+            textFormat="plainText"
+        ).execute()
+
+        replies = []
+
+        for reply in response.get("items", []):
+            snippet = reply.get("snippet", {})
+
+            replies.append({
+                "reply_id": reply.get("id"),
+                "author": snippet.get("authorDisplayName"),
+                "text": snippet.get("textDisplay"),
+                "published_at": snippet.get("publishedAt"),
+                "like_count": snippet.get("likeCount", 0)
+            })
+
+        return {
+            "channel_id": channel_id,
+            "channel_title": row[0],
+            "parent_comment_id": comment_id,
+            "total_replies_returned": len(replies),
+            "replies": replies
+        }
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"YouTube API error: {str(exc)[:300]}"
+        )
