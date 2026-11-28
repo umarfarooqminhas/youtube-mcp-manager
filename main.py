@@ -1,8 +1,10 @@
 import os
 import json
 import sqlite3
+import hmac
 from pathlib import Path
 from urllib.parse import urlencode
+from contextlib import asynccontextmanager
 
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request, HTTPException
@@ -13,8 +15,12 @@ from googleapiclient.discovery import build
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 
+from mcp.server import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+
 APP_NAME = "YouTube MCP Manager"
 DB_PATH = os.getenv("DB_PATH", "/data/tokens.db")
+
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
@@ -22,13 +28,94 @@ SCOPES = [
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 ]
 
-app = FastAPI(title=APP_NAME)
+
+# MCP server
+mcp_server = MCPServer("YouTube MCP Manager")
+
+
+@mcp_server.tool()
+def test_connection() -> str:
+    """Check that the YouTube MCP Manager is reachable."""
+    return "Connection successful. YouTube MCP Manager is running."
+
+
+# Railway hostname security
+mcp_transport_security = TransportSecuritySettings(
+    allowed_hosts=[
+        "youtube-mcp-manager-api-production.up.railway.app",
+        "youtube-mcp-manager-api-production.up.railway.app:*",
+    ]
+)
+
+mcp_http_app = mcp_server.streamable_http_app(
+    streamable_http_path="/",
+    transport_security=mcp_transport_security,
+    json_response=True,
+)
+
+
+# Require the dedicated MCP bearer token
+class BearerTokenMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        authorization = headers.get(b"authorization", b"").decode(
+            "utf-8", errors="ignore"
+        )
+
+        expected_token = os.environ.get("MCP_ACCESS_TOKEN", "")
+        supplied_token = (
+            authorization[7:]
+            if authorization.startswith("Bearer ")
+            else ""
+        )
+
+        if not expected_token or not hmac.compare_digest(
+            supplied_token, expected_token
+        ):
+            body = b'{"detail":"Unauthorized"}'
+            await send({
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            })
+            await send({
+                "type": "http.response.body",
+                "body": body,
+            })
+            return
+
+        await self.app(scope, receive, send)
+
+
+# Start MCP session manager with the main FastAPI application
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with mcp_server.session_manager.run():
+        yield
+
+
+app = FastAPI(title=APP_NAME, lifespan=lifespan)
+
 app.add_middleware(
     SessionMiddleware,
     secret_key=os.environ["SESSION_SECRET"],
     https_only=True,
     same_site="lax",
 )
+
+# MCP endpoint: /mcp/
+app.mount("/mcp", BearerTokenMiddleware(mcp_http_app))
+
 
 def db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
