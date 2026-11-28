@@ -576,3 +576,105 @@ def channel_daily_analytics(channel_id: str, request: Request):
         "daily_results": daily_results
     }
 
+
+@app.get("/channel-videos/{channel_id}")
+def channel_videos(channel_id: str, request: Request):
+    """Retrieve top 50 videos and their 28-day analytics."""
+    require_admin(request)
+
+    from datetime import date, timedelta
+
+    conn = db()
+    row = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    creds = get_channel_credentials(channel_id)
+
+    analytics = build(
+        "youtubeAnalytics",
+        "v2",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    end_date = date.today() - timedelta(days=2)
+    start_date = end_date - timedelta(days=27)
+
+    response = analytics.reports().query(
+        ids="channel==MINE",
+        startDate=start_date.isoformat(),
+        endDate=end_date.isoformat(),
+        metrics=(
+            "views,estimatedMinutesWatched,averageViewDuration,"
+            "averageViewPercentage,subscribersGained,subscribersLost,"
+            "likes,comments,shares"
+        ),
+        dimensions="video",
+        sort="-views",
+        maxResults=50
+    ).execute()
+
+    rows = response.get("rows", [])
+
+    video_ids = [item[0] for item in rows]
+
+    video_details = {}
+
+    if video_ids:
+        details_response = youtube.videos().list(
+            part="snippet,contentDetails",
+            id=",".join(video_ids)
+        ).execute()
+
+        for item in details_response.get("items", []):
+            video_details[item["id"]] = {
+                "title": item["snippet"]["title"],
+                "published_at": item["snippet"]["publishedAt"],
+                "thumbnail": item["snippet"].get(
+                    "thumbnails", {}
+                ).get("high", {}).get("url"),
+                "duration": item["contentDetails"]["duration"]
+            }
+
+    videos = []
+
+    for item in rows:
+        video_id = item[0]
+
+        videos.append({
+            "video_id": video_id,
+            **video_details.get(video_id, {}),
+            "views": int(item[1]),
+            "watch_time_hours": round(int(item[2]) / 60, 2),
+            "average_view_duration_seconds": item[3],
+            "average_view_percentage": item[4],
+            "subscribers_gained": int(item[5]),
+            "subscribers_lost": int(item[6]),
+            "likes": int(item[7]),
+            "comments": int(item[8]),
+            "shares": int(item[9])
+        })
+
+    return {
+        "channel_id": channel_id,
+        "channel_title": row[0],
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat()
+        },
+        "total_videos_returned": len(videos),
+        "videos": videos
+    }
