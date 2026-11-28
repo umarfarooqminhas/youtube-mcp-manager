@@ -6,3 +6,4 @@ google-auth>=2.35,<3
 cryptography>=43,<46
 itsdangerous>=2.2,<3
 python-multipart>=0.0.9,<1
+mcp>=2.3,<3
