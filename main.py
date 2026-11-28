@@ -113,6 +113,16 @@ app.add_middleware(
     same_site="lax",
 )
 
+
+@app.middleware("http")
+async def normalize_mcp_endpoint(request: Request, call_next):
+    if request.scope["path"] == "/mcp":
+        request.scope["path"] = "/mcp/"
+        request.scope["raw_path"] = b"/mcp/"
+
+    return await call_next(request)
+
+
 # MCP endpoint: /mcp/
 app.mount("/mcp", BearerTokenMiddleware(mcp_http_app))
 
