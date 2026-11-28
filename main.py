@@ -685,7 +685,6 @@ def channel_comments(channel_id: str, request: Request):
     """Retrieve the latest 100 published comment threads for a channel."""
     require_admin(request)
 
-    # Verify that this channel is connected.
     conn = db()
     row = conn.execute(
         "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
@@ -706,7 +705,6 @@ def channel_comments(channel_id: str, request: Request):
     )
 
     try:
-        # Retrieve the latest published comment threads.
         response = youtube.commentThreads().list(
             part="snippet",
             allThreadsRelatedToChannelId=channel_id,
@@ -717,7 +715,6 @@ def channel_comments(channel_id: str, request: Request):
 
         items = response.get("items", [])
 
-        # Collect video IDs to retrieve their titles in one API call.
         video_ids = list({
             item.get("snippet", {}).get("videoId")
             for item in items
@@ -726,10 +723,13 @@ def channel_comments(channel_id: str, request: Request):
 
         video_titles = {}
 
-        if video_ids:
+        # YouTube accepts up to 50 video IDs per request.
+        for i in range(0, len(video_ids), 50):
+            batch = video_ids[i:i + 50]
+
             video_response = youtube.videos().list(
                 part="snippet",
-                id=",".join(video_ids)
+                id=",".join(batch)
             ).execute()
 
             for video in video_response.get("items", []):
@@ -737,67 +737,32 @@ def channel_comments(channel_id: str, request: Request):
 
         comments = []
 
-    
-for thread in items:
-    thread_snippet = thread.get("snippet", {})
-    top_comment = thread_snippet.get("topLevelComment", {})
-    comment = top_comment.get("snippet", {})
+        for thread in items:
+            thread_snippet = thread.get("snippet", {})
+            top_comment = thread_snippet.get("topLevelComment", {})
+            comment = top_comment.get("snippet", {})
+            video_id = thread_snippet.get("videoId")
 
-    video_id = thread_snippet.get("videoId")
-    comment_id = top_comment.get("id")
-
-    # Retrieve replies to determine whether the channel owner responded
-    replies = []
-
-    if thread_snippet.get("totalReplyCount", 0) > 0 and comment_id:
-        replies_response = youtube.comments().list(
-            part="snippet",
-            parentId=comment_id,
-            maxResults=100,
-            textFormat="plainText"
-        ).execute()
-
-        replies = replies_response.get("items", [])
-
-    owner_replied = any(
-        reply.get("snippet", {})
-             .get("authorChannelId", {})
-             .get("value") == channel_id
-        for reply in replies
-    )
-
-    # Basic repetitive-content flag for manual review
-    comment_text = comment.get("textDisplay", "")
-    words = comment_text.lower().split()
-
-    repetitive = (
-        len(words) >= 12
-        and len(set(words)) / len(words) < 0.35
-    )
-
-    all_comments.append({
-        "channel_id": channel_id,
-        "channel_title": title,
-        "thread_id": thread.get("id"),
-        "comment_id": comment_id,
-        "video_id": video_id,
-        "video_title": video_titles.get(
-            video_id, "Channel comment"
-        ),
-        "author": comment.get("authorDisplayName"),
-        "text": comment_text,
-        "published_at": comment.get("publishedAt"),
-        "like_count": comment.get("likeCount", 0),
-        "total_replies": thread_snippet.get("totalReplyCount", 0),
-        "has_replies": thread_snippet.get("totalReplyCount", 0) > 0,
-        "owner_replied": owner_replied,
-        "reply_status": (
-            "replied" if owner_replied else "needs_reply"
-        ),
-        "moderation_flag": (
-            "manual_review" if repetitive else "none"
-        )
-    })
+            comments.append({
+                "channel_id": channel_id,
+                "channel_title": row[0],
+                "thread_id": thread.get("id"),
+                "comment_id": top_comment.get("id"),
+                "video_id": video_id,
+                "video_title": video_titles.get(
+                    video_id, "Channel comment"
+                ),
+                "author": comment.get("authorDisplayName"),
+                "text": comment.get("textDisplay"),
+                "published_at": comment.get("publishedAt"),
+                "like_count": comment.get("likeCount", 0),
+                "total_replies": thread_snippet.get(
+                    "totalReplyCount", 0
+                ),
+                "has_replies": (
+                    thread_snippet.get("totalReplyCount", 0) > 0
+                )
+            })
 
         return {
             "channel_id": channel_id,
@@ -904,6 +869,7 @@ def comment_replies(
         )
 
 
+
 @app.get("/all-channel-comments")
 def all_channel_comments(request: Request):
     """Retrieve recent comments from all connected channels."""
@@ -947,10 +913,13 @@ def all_channel_comments(request: Request):
 
             video_titles = {}
 
-            if video_ids:
+            # YouTube accepts up to 50 video IDs per request.
+            for i in range(0, len(video_ids), 50):
+                batch = video_ids[i:i + 50]
+
                 video_response = youtube.videos().list(
                     part="snippet",
-                    id=",".join(video_ids)
+                    id=",".join(batch)
                 ).execute()
 
                 for video in video_response.get("items", []):
@@ -966,25 +935,75 @@ def all_channel_comments(request: Request):
                 comment = top_comment.get("snippet", {})
 
                 video_id = thread_snippet.get("videoId")
+                comment_id = top_comment.get("id")
+
+                total_replies = thread_snippet.get(
+                    "totalReplyCount", 0
+                )
+
+                # Check whether this channel has replied.
+                replies = []
+                reply_check_error = None
+
+                if total_replies > 0 and comment_id:
+                    try:
+                        replies_response = youtube.comments().list(
+                            part="snippet",
+                            parentId=comment_id,
+                            maxResults=100,
+                            textFormat="plainText"
+                        ).execute()
+
+                        replies = replies_response.get("items", [])
+
+                    except Exception as reply_exc:
+                        reply_check_error = str(reply_exc)[:200]
+
+                owner_replied = any(
+                    reply.get("snippet", {})
+                         .get("authorChannelId", {})
+                         .get("value") == channel_id
+                    for reply in replies
+                )
+
+                # A failed reply lookup must not be labelled unanswered.
+                if reply_check_error:
+                    reply_status = "unknown"
+                elif owner_replied:
+                    reply_status = "replied"
+                else:
+                    reply_status = "needs_reply"
+
+                comment_text = comment.get("textDisplay", "")
+                words = comment_text.lower().split()
+
+                repetitive = (
+                    len(words) >= 12
+                    and len(set(words)) / len(words) < 0.35
+                )
 
                 all_comments.append({
                     "channel_id": channel_id,
                     "channel_title": title,
                     "thread_id": thread.get("id"),
-                    "comment_id": top_comment.get("id"),
+                    "comment_id": comment_id,
                     "video_id": video_id,
                     "video_title": video_titles.get(
                         video_id, "Channel comment"
                     ),
                     "author": comment.get("authorDisplayName"),
-                    "text": comment.get("textDisplay"),
+                    "text": comment_text,
                     "published_at": comment.get("publishedAt"),
                     "like_count": comment.get("likeCount", 0),
-                    "total_replies": thread_snippet.get(
-                        "totalReplyCount", 0
+                    "total_replies": total_replies,
+                    "has_replies": total_replies > 0,
+                    "owner_replied": (
+                        owner_replied if not reply_check_error else None
                     ),
-                    "has_replies": (
-                        thread_snippet.get("totalReplyCount", 0) > 0
+                    "reply_status": reply_status,
+                    "reply_check_error": reply_check_error,
+                    "moderation_flag": (
+                        "repetitive_text" if repetitive else "none"
                     )
                 })
 
