@@ -104,64 +104,123 @@ def logout(request: Request):
 def health():
     return {"status": "ok", "service": "youtube-mcp-manager"}
 
+
 @app.get("/auth/google")
 def auth_google(request: Request):
     require_admin(request)
+
     flow = Flow.from_client_config(
         oauth_client_config(),
         scopes=SCOPES,
         redirect_uri=os.environ["GOOGLE_REDIRECT_URI"],
     )
+
     authorization_url, state = flow.authorization_url(
         access_type="offline",
         include_granted_scopes="true",
         prompt="consent",
     )
+
+    # Preserve both OAuth state and PKCE verifier across the redirect.
     request.session["oauth_state"] = state
+    request.session["oauth_code_verifier"] = flow.code_verifier
+
     return RedirectResponse(authorization_url)
+
 
 @app.get("/oauth2/callback")
 def oauth_callback(request: Request, state: str, code: str = None, error: str = None):
     if error:
-        raise HTTPException(status_code=400, detail=f"Google OAuth error: {error}")
-    expected_state = request.session.get("oauth_state")
-    if not expected_state or state != expected_state:
-        raise HTTPException(status_code=400, detail="Invalid OAuth state. Start again from /auth/google.")
-    if not code:
-        raise HTTPException(status_code=400, detail="Missing authorization code.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Google OAuth error: {error}"
+        )
 
+    expected_state = request.session.get("oauth_state")
+    code_verifier = request.session.get("oauth_code_verifier")
+
+    if not expected_state or state != expected_state:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid OAuth state. Start again from /auth/google."
+        )
+
+    if not code:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing authorization code."
+        )
+
+    if not code_verifier:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing PKCE verifier. Restart Google authorisation."
+        )
+
+    # Recreate the OAuth flow with the original PKCE verifier.
     flow = Flow.from_client_config(
         oauth_client_config(),
         scopes=SCOPES,
         state=state,
         redirect_uri=os.environ["GOOGLE_REDIRECT_URI"],
+        code_verifier=code_verifier,
     )
+
     flow.fetch_token(code=code)
     creds = flow.credentials
 
-    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
-    response = youtube.channels().list(part="snippet", mine=True).execute()
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    response = youtube.channels().list(
+        part="snippet",
+        mine=True
+    ).execute()
+
     items = response.get("items", [])
+
     if not items:
-        raise HTTPException(status_code=404, detail="No YouTube channel was found for this Google account.")
+        raise HTTPException(
+            status_code=404,
+            detail="No YouTube channel was found for this Google account."
+        )
 
     conn = db()
     saved = []
+
     encrypted = cipher().encrypt(creds.to_json().encode())
+
     for item in items:
         channel_id = item["id"]
         title = item["snippet"]["title"]
+
         conn.execute("""
-            INSERT INTO channel_tokens(channel_id, channel_title, google_email, encrypted_token)
+            INSERT INTO channel_tokens(
+                channel_id,
+                channel_title,
+                google_email,
+                encrypted_token
+            )
             VALUES (?, ?, ?, ?)
             ON CONFLICT(channel_id) DO UPDATE SET
                 channel_title=excluded.channel_title,
                 encrypted_token=excluded.encrypted_token
         """, (channel_id, title, None, encrypted))
-        saved.append({"channel_id": channel_id, "title": title})
+
+        saved.append({
+            "channel_id": channel_id,
+            "title": title
+        })
+
     conn.commit()
     conn.close()
+
     request.session.pop("oauth_state", None)
+    request.session.pop("oauth_code_verifier", None)
 
     return JSONResponse({
         "message": "Google authorisation completed. Channel token stored encrypted.",
