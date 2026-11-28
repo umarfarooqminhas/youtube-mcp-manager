@@ -869,3 +869,107 @@ def comment_replies(
             status_code=502,
             detail=f"YouTube API error: {str(exc)[:300]}"
         )
+
+
+@app.get("/all-channel-comments")
+def all_channel_comments(request: Request):
+    """Retrieve recent comments from all connected channels."""
+    require_admin(request)
+
+    conn = db()
+    channels = conn.execute(
+        "SELECT channel_id, channel_title FROM channel_tokens ORDER BY channel_title"
+    ).fetchall()
+    conn.close()
+
+    all_comments = []
+    errors = []
+
+    for channel_id, title in channels:
+        try:
+            creds = get_channel_credentials(channel_id)
+
+            youtube = build(
+                "youtube",
+                "v3",
+                credentials=creds,
+                cache_discovery=False
+            )
+
+            response = youtube.commentThreads().list(
+                part="snippet",
+                allThreadsRelatedToChannelId=channel_id,
+                maxResults=100,
+                order="time",
+                textFormat="plainText"
+            ).execute()
+
+            items = response.get("items", [])
+
+            video_ids = list({
+                item.get("snippet", {}).get("videoId")
+                for item in items
+                if item.get("snippet", {}).get("videoId")
+            })
+
+            video_titles = {}
+
+            if video_ids:
+                video_response = youtube.videos().list(
+                    part="snippet",
+                    id=",".join(video_ids)
+                ).execute()
+
+                for video in video_response.get("items", []):
+                    video_titles[video["id"]] = (
+                        video["snippet"]["title"]
+                    )
+
+            for thread in items:
+                thread_snippet = thread.get("snippet", {})
+                top_comment = thread_snippet.get(
+                    "topLevelComment", {}
+                )
+                comment = top_comment.get("snippet", {})
+
+                video_id = thread_snippet.get("videoId")
+
+                all_comments.append({
+                    "channel_id": channel_id,
+                    "channel_title": title,
+                    "thread_id": thread.get("id"),
+                    "comment_id": top_comment.get("id"),
+                    "video_id": video_id,
+                    "video_title": video_titles.get(
+                        video_id, "Channel comment"
+                    ),
+                    "author": comment.get("authorDisplayName"),
+                    "text": comment.get("textDisplay"),
+                    "published_at": comment.get("publishedAt"),
+                    "like_count": comment.get("likeCount", 0),
+                    "total_replies": thread_snippet.get(
+                        "totalReplyCount", 0
+                    ),
+                    "has_replies": (
+                        thread_snippet.get("totalReplyCount", 0) > 0
+                    )
+                })
+
+        except Exception as exc:
+            errors.append({
+                "channel_id": channel_id,
+                "channel_title": title,
+                "error": str(exc)[:300]
+            })
+
+    all_comments.sort(
+        key=lambda item: item.get("published_at", ""),
+        reverse=True
+    )
+
+    return {
+        "total_channels": len(channels),
+        "total_comments": len(all_comments),
+        "channels_with_errors": errors,
+        "comments": all_comments
+    }
