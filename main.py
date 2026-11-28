@@ -678,3 +678,104 @@ def channel_videos(channel_id: str, request: Request):
         "total_videos_returned": len(videos),
         "videos": videos
     }
+
+
+@app.get("/channel-comments/{channel_id}")
+def channel_comments(channel_id: str, request: Request):
+    """Retrieve the latest 100 published comment threads for a channel."""
+    require_admin(request)
+
+    # Verify that this channel is connected.
+    conn = db()
+    row = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    creds = get_channel_credentials(channel_id)
+
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    try:
+        # Retrieve the latest published comment threads.
+        response = youtube.commentThreads().list(
+            part="snippet",
+            allThreadsRelatedToChannelId=channel_id,
+            maxResults=100,
+            order="time",
+            textFormat="plainText"
+        ).execute()
+
+        items = response.get("items", [])
+
+        # Collect video IDs to retrieve their titles in one API call.
+        video_ids = list({
+            item.get("snippet", {}).get("videoId")
+            for item in items
+            if item.get("snippet", {}).get("videoId")
+        })
+
+        video_titles = {}
+
+        if video_ids:
+            video_response = youtube.videos().list(
+                part="snippet",
+                id=",".join(video_ids)
+            ).execute()
+
+            for video in video_response.get("items", []):
+                video_titles[video["id"]] = video["snippet"]["title"]
+
+        comments = []
+
+        for thread in items:
+            thread_snippet = thread.get("snippet", {})
+            top_comment = thread_snippet.get(
+                "topLevelComment", {}
+            )
+
+            comment = top_comment.get("snippet", {})
+            video_id = thread_snippet.get("videoId")
+
+            comments.append({
+                "thread_id": thread.get("id"),
+                "comment_id": top_comment.get("id"),
+                "video_id": video_id,
+                "video_title": video_titles.get(
+                    video_id, "Channel comment"
+                ),
+                "author": comment.get("authorDisplayName"),
+                "author_channel_id": comment.get(
+                    "authorChannelId", {}
+                ).get("value"),
+                "text": comment.get("textDisplay"),
+                "published_at": comment.get("publishedAt"),
+                "updated_at": comment.get("updatedAt"),
+                "like_count": comment.get("likeCount", 0),
+                "total_replies": thread_snippet.get(
+                    "totalReplyCount", 0
+                )
+            })
+
+        return {
+            "channel_id": channel_id,
+            "channel_title": row[0],
+            "total_comments_returned": len(comments),
+            "next_page_token": response.get("nextPageToken"),
+            "comments": comments
+        }
+
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"YouTube comments API error: {str(exc)[:300]}"
+        )
