@@ -1122,3 +1122,82 @@ def all_channel_comments(request: Request):
         "channels_with_errors": errors,
         "comments": all_comments
     }
+
+
+# ============================================================
+# MCP READ-ONLY TOOLS
+# These tools are protected by MCP_ACCESS_TOKEN middleware.
+# Existing browser routes continue to require admin login.
+# ============================================================
+
+def _mcp_internal_request() -> Request:
+    """
+    Internal request used to reuse existing route logic.
+    This is not an incoming HTTP request and is only used
+    after the MCP bearer-token authentication has succeeded.
+    """
+    return Request({
+        "type": "http",
+        "method": "GET",
+        "path": "/mcp",
+        "headers": [],
+        "session": {"admin": True},
+    })
+
+
+@mcp_server.tool()
+def list_channels() -> dict:
+    """List all YouTube channels connected to this manager."""
+    return channels(_mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_channel_stats() -> dict:
+    """Get lifetime views, subscribers and video counts for all connected channels."""
+    return channel_stats(_mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_channel_analytics(channel_id: str) -> dict:
+    """Get 28-day YouTube Analytics for one connected channel."""
+    return channel_analytics(channel_id, _mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_all_channel_analytics() -> dict:
+    """Get 28-day analytics and combined totals across all connected channels."""
+    return all_channel_analytics(_mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_daily_analytics(channel_id: str) -> dict:
+    """Get daily views, watch time and subscribers gained for a connected channel."""
+    return channel_daily_analytics(channel_id, _mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_top_videos(channel_id: str) -> dict:
+    """Get the top 50 videos and their 28-day performance metrics for a channel."""
+    return channel_videos(channel_id, _mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_channel_comments(channel_id: str) -> dict:
+    """Retrieve the latest 100 comment threads for one connected channel."""
+    return channel_comments(channel_id, _mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_all_channel_comments() -> dict:
+    """Retrieve recent comments across all connected channels, including reply status."""
+    return all_channel_comments(_mcp_internal_request())
+
+
+@mcp_server.tool()
+def get_comment_replies(channel_id: str, comment_id: str) -> dict:
+    """Retrieve replies to a comment after verifying it belongs to the specified channel."""
+    return comment_replies(
+        channel_id,
+        comment_id,
+        _mcp_internal_request()
+    )
