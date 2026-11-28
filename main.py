@@ -414,3 +414,105 @@ def channel_analytics(channel_id: str, request: Request):
         "column_headers": response.get("columnHeaders", []),
         "rows": response.get("rows", [])
     }
+
+
+@app.get("/all-channel-analytics")
+def all_channel_analytics(request: Request):
+    """Retrieve 28-day analytics for every connected channel."""
+    require_admin(request)
+
+    from datetime import date, timedelta
+
+    end_date = date.today() - timedelta(days=2)
+    start_date = end_date - timedelta(days=27)
+
+    conn = db()
+    channels = conn.execute(
+        "SELECT channel_id, channel_title FROM channel_tokens ORDER BY channel_title"
+    ).fetchall()
+    conn.close()
+
+    results = []
+    totals = {
+        "views": 0,
+        "watch_time_minutes": 0,
+        "subscribers_gained": 0,
+        "subscribers_lost": 0
+    }
+
+    for channel_id, title in channels:
+        try:
+            creds = get_channel_credentials(channel_id)
+
+            analytics = build(
+                "youtubeAnalytics",
+                "v2",
+                credentials=creds,
+                cache_discovery=False
+            )
+
+            response = analytics.reports().query(
+                ids="channel==MINE",
+                startDate=start_date.isoformat(),
+                endDate=end_date.isoformat(),
+                metrics=(
+                    "views,estimatedMinutesWatched,"
+                    "averageViewDuration,subscribersGained,subscribersLost"
+                )
+            ).execute()
+
+            rows = response.get("rows", [])
+
+            if rows:
+                views, watch_minutes, avg_duration, gained, lost = rows[0]
+
+                views = int(views)
+                watch_minutes = int(watch_minutes)
+                gained = int(gained)
+                lost = int(lost)
+
+                totals["views"] += views
+                totals["watch_time_minutes"] += watch_minutes
+                totals["subscribers_gained"] += gained
+                totals["subscribers_lost"] += lost
+
+                results.append({
+                    "channel_id": channel_id,
+                    "channel_title": title,
+                    "views": views,
+                    "watch_time_hours": round(watch_minutes / 60, 2),
+                    "average_view_duration_seconds": avg_duration,
+                    "subscribers_gained": gained,
+                    "subscribers_lost": lost,
+                    "net_subscribers": gained - lost
+                })
+            else:
+                results.append({
+                    "channel_id": channel_id,
+                    "channel_title": title,
+                    "message": "No analytics data available for this period."
+                })
+
+        except Exception as exc:
+            results.append({
+                "channel_id": channel_id,
+                "channel_title": title,
+                "error": str(exc)[:300]
+            })
+
+    totals["watch_time_hours"] = round(
+        totals["watch_time_minutes"] / 60, 2
+    )
+    totals["net_subscribers"] = (
+        totals["subscribers_gained"] - totals["subscribers_lost"]
+    )
+
+    return {
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat()
+        },
+        "total_channels": len(channels),
+        "channels": results,
+        "combined_totals": totals
+    }
