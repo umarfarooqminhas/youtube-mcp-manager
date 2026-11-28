@@ -243,3 +243,126 @@ def channels(request: Request):
 @app.get("/privacy")
 def privacy():
     return {"notice": "This private utility stores OAuth tokens encrypted at rest for the channel owner. Do not expose this service publicly without adding access control."}
+
+
+def get_channel_credentials(channel_id: str):
+    """Retrieve and refresh the encrypted Google credentials for a channel."""
+    conn = db()
+
+    row = conn.execute(
+        "SELECT encrypted_token FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    try:
+        token_json = cipher().decrypt(row[0]).decode()
+        creds = Credentials.from_authorized_user_info(
+            json.loads(token_json),
+            SCOPES
+        )
+
+        # Refresh expired access tokens automatically.
+        if creds.expired and creds.refresh_token:
+            creds.refresh(GoogleRequest())
+
+            encrypted = cipher().encrypt(creds.to_json().encode())
+
+            conn.execute(
+                "UPDATE channel_tokens SET encrypted_token = ? WHERE channel_id = ?",
+                (encrypted, channel_id)
+            )
+            conn.commit()
+
+        if not creds.valid:
+            raise HTTPException(
+                status_code=401,
+                detail="Google credentials are invalid. Reauthorise this channel."
+            )
+
+        return creds
+
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Could not load Google credentials. Reauthorisation may be required."
+        )
+    finally:
+        conn.close()
+
+
+@app.get("/channel-stats")
+def channel_stats(request: Request):
+    """Retrieve lifetime statistics for all connected YouTube channels."""
+    require_admin(request)
+
+    conn = db()
+    rows = conn.execute(
+        "SELECT channel_id, channel_title FROM channel_tokens ORDER BY channel_title"
+    ).fetchall()
+    conn.close()
+
+    results = []
+
+    for channel_id, stored_title in rows:
+        try:
+            creds = get_channel_credentials(channel_id)
+
+            youtube = build(
+                "youtube",
+                "v3",
+                credentials=creds,
+                cache_discovery=False
+            )
+
+            response = youtube.channels().list(
+                part="snippet,statistics",
+                id=channel_id
+            ).execute()
+
+            items = response.get("items", [])
+
+            if not items:
+                results.append({
+                    "channel_id": channel_id,
+                    "title": stored_title,
+                    "error": "Channel not returned by YouTube API."
+                })
+                continue
+
+            item = items[0]
+            stats = item.get("statistics", {})
+
+            results.append({
+                "channel_id": channel_id,
+                "title": item["snippet"]["title"],
+                "statistics": {
+                    "total_views": int(stats.get("viewCount", 0)),
+                    "subscribers": (
+                        int(stats["subscriberCount"])
+                        if "subscriberCount" in stats else None
+                    ),
+                    "total_videos": int(stats.get("videoCount", 0)),
+                    "subscribers_hidden": stats.get(
+                        "hiddenSubscriberCount", False
+                    )
+                }
+            })
+
+        except Exception as exc:
+            results.append({
+                "channel_id": channel_id,
+                "title": stored_title,
+                "error": str(exc)[:300]
+            })
+
+    return {
+        "total_channels": len(rows),
+        "channels": results
+    }
+
