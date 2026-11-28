@@ -366,3 +366,51 @@ def channel_stats(request: Request):
         "channels": results
     }
 
+
+@app.get("/channel-analytics/{channel_id}")
+def channel_analytics(channel_id: str, request: Request):
+    """Retrieve 28-day YouTube Analytics for a connected channel."""
+    require_admin(request)
+
+    # Only allow channels already connected to this app.
+    conn = db()
+    row = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    creds = get_channel_credentials(channel_id)
+
+    analytics = build(
+        "youtubeAnalytics",
+        "v2",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    from datetime import date, timedelta
+
+    end_date = date.today() - timedelta(days=2)
+    start_date = end_date - timedelta(days=27)
+
+    response = analytics.reports().query(
+        ids="channel==MINE",
+        startDate=start_date.isoformat(),
+        endDate=end_date.isoformat(),
+        metrics="views,estimatedMinutesWatched,averageViewDuration,subscribersGained,subscribersLost"
+    ).execute()
+
+    return {
+        "channel_id": channel_id,
+        "channel_title": row[0],
+        "period": {
+            "start": start_date.isoformat(),
+            "end": end_date.isoformat()
+        },
+        "column_headers": response.get("columnHeaders", []),
+        "rows": response.get("rows", [])
+    }
