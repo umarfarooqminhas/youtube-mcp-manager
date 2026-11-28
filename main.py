@@ -737,34 +737,67 @@ def channel_comments(channel_id: str, request: Request):
 
         comments = []
 
-        for thread in items:
-            thread_snippet = thread.get("snippet", {})
-            top_comment = thread_snippet.get(
-                "topLevelComment", {}
-            )
+    
+for thread in items:
+    thread_snippet = thread.get("snippet", {})
+    top_comment = thread_snippet.get("topLevelComment", {})
+    comment = top_comment.get("snippet", {})
 
-            comment = top_comment.get("snippet", {})
-            video_id = thread_snippet.get("videoId")
+    video_id = thread_snippet.get("videoId")
+    comment_id = top_comment.get("id")
 
-            comments.append({
-                "thread_id": thread.get("id"),
-                "comment_id": top_comment.get("id"),
-                "video_id": video_id,
-                "video_title": video_titles.get(
-                    video_id, "Channel comment"
-                ),
-                "author": comment.get("authorDisplayName"),
-                "author_channel_id": comment.get(
-                    "authorChannelId", {}
-                ).get("value"),
-                "text": comment.get("textDisplay"),
-                "published_at": comment.get("publishedAt"),
-                "updated_at": comment.get("updatedAt"),
-                "like_count": comment.get("likeCount", 0),
-                "total_replies": thread_snippet.get(
-                    "totalReplyCount", 0
-                )
-            })
+    # Retrieve replies to determine whether the channel owner responded
+    replies = []
+
+    if thread_snippet.get("totalReplyCount", 0) > 0 and comment_id:
+        replies_response = youtube.comments().list(
+            part="snippet",
+            parentId=comment_id,
+            maxResults=100,
+            textFormat="plainText"
+        ).execute()
+
+        replies = replies_response.get("items", [])
+
+    owner_replied = any(
+        reply.get("snippet", {})
+             .get("authorChannelId", {})
+             .get("value") == channel_id
+        for reply in replies
+    )
+
+    # Basic repetitive-content flag for manual review
+    comment_text = comment.get("textDisplay", "")
+    words = comment_text.lower().split()
+
+    repetitive = (
+        len(words) >= 12
+        and len(set(words)) / len(words) < 0.35
+    )
+
+    all_comments.append({
+        "channel_id": channel_id,
+        "channel_title": title,
+        "thread_id": thread.get("id"),
+        "comment_id": comment_id,
+        "video_id": video_id,
+        "video_title": video_titles.get(
+            video_id, "Channel comment"
+        ),
+        "author": comment.get("authorDisplayName"),
+        "text": comment_text,
+        "published_at": comment.get("publishedAt"),
+        "like_count": comment.get("likeCount", 0),
+        "total_replies": thread_snippet.get("totalReplyCount", 0),
+        "has_replies": thread_snippet.get("totalReplyCount", 0) > 0,
+        "owner_replied": owner_replied,
+        "reply_status": (
+            "replied" if owner_replied else "needs_reply"
+        ),
+        "moderation_flag": (
+            "manual_review" if repetitive else "none"
+        )
+    })
 
         return {
             "channel_id": channel_id,
