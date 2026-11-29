@@ -25,6 +25,7 @@ DEFAULT_SERVER = os.getenv(
     "https://youtube-mcp-manager-api-production.up.railway.app/upload",
 )
 ALLOWED_EXT = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
+ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 CHUNK = 1024 * 1024  # 1 MB
 
 
@@ -32,9 +33,18 @@ def main():
     parser = argparse.ArgumentParser(
         description="Upload a local video file to the YouTube MCP Manager on Railway."
     )
-    parser.add_argument("file", help="Path to the local video file (.mp4 etc.)")
+    parser.add_argument("file", help="Path to the local file (video, or image for a thumbnail)")
     parser.add_argument("--server", default=DEFAULT_SERVER, help="Upload endpoint URL")
+    parser.add_argument("--kind", choices=["video", "thumbnail"], default="video",
+                        help="What to upload: a video (default) or a thumbnail image")
     args = parser.parse_args()
+
+    if args.kind == "thumbnail":
+        allowed = ALLOWED_IMAGE_EXT
+        if args.server.endswith("/upload"):
+            args.server = args.server[: -len("/upload")] + "/upload-thumbnail"
+    else:
+        allowed = ALLOWED_EXT
 
     token = os.getenv("UPLOAD_TOKEN", "").strip()
     if not token:
@@ -50,9 +60,9 @@ def main():
         return 2
 
     ext = os.path.splitext(path)[1].lower()
-    if ext not in ALLOWED_EXT:
+    if ext not in allowed:
         print(
-            f"ERROR: Unsupported file type '{ext}'. Allowed: {sorted(ALLOWED_EXT)}",
+            f"ERROR: Unsupported file type '{ext}'. Allowed: {sorted(allowed)}",
             file=sys.stderr,
         )
         return 2
@@ -105,7 +115,10 @@ def main():
         return 1
 
     print("SUCCESS")
-    print(f"upload_id: {data.get('upload_id')}")
+    if data.get("thumb_id"):
+        print(f"thumb_id: {data.get('thumb_id')}")
+    else:
+        print(f"upload_id: {data.get('upload_id')}")
     print(f"file_size: {data.get('file_size')}")
     return 0
 

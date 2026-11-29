@@ -37,6 +37,11 @@ MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "2048")) * 1024 * 1024
 ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
 DEFAULT_CATEGORY_ID = "22"  # YouTube "People & Blogs"
 
+# Thumbnail storage (Railway persistent volume at /data)
+THUMBNAIL_DIR = os.getenv("THUMBNAIL_DIR", "/data/thumbnails")
+ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".png"}
+MAX_THUMB_BYTES = 2 * 1024 * 1024  # YouTube custom thumbnail limit
+
 
 # MCP server
 mcp_server = MCPServer("YouTube MCP Manager")
@@ -183,6 +188,16 @@ def db():
             error_detail TEXT,
             prepared_at TEXT,
             published_at TEXT
+        )
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS thumbnails (
+            thumb_id TEXT PRIMARY KEY,
+            original_filename TEXT,
+            stored_path TEXT NOT NULL,
+            file_size INTEGER,
+            uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
@@ -1675,6 +1690,95 @@ async def upload_video(request: Request):
     }
 
 
+def _safe_image_extension(filename: str) -> str:
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in ALLOWED_IMAGE_EXT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported image type '{ext}'. Allowed: {sorted(ALLOWED_IMAGE_EXT)}"
+        )
+    return ext
+
+
+@app.post("/upload-thumbnail")
+async def upload_thumbnail(request: Request):
+    """Receive a streamed thumbnail image and store it on /data (auth: UPLOAD_TOKEN)."""
+    expected = os.environ.get("UPLOAD_TOKEN", "")
+    authorization = request.headers.get("authorization", "")
+    supplied = authorization[7:] if authorization.startswith("Bearer ") else ""
+
+    if not expected or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized upload.")
+
+    original_filename = os.path.basename(
+        request.headers.get("x-filename", "thumbnail.jpg")
+    )
+    ext = _safe_image_extension(original_filename)
+
+    declared = request.headers.get("content-length")
+    limit_mb = MAX_THUMB_BYTES // (1024 * 1024)
+    if declared and declared.isdigit() and int(declared) > MAX_THUMB_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Thumbnail exceeds the {limit_mb} MB limit."
+        )
+
+    thumb_id = secrets.token_urlsafe(16)
+    Path(THUMBNAIL_DIR).mkdir(parents=True, exist_ok=True)
+    stored_path = os.path.join(THUMBNAIL_DIR, f"{thumb_id}{ext}")
+
+    total = 0
+    try:
+        with open(stored_path, "wb") as f:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_THUMB_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Thumbnail exceeds the {limit_mb} MB limit."
+                    )
+                f.write(chunk)
+    except HTTPException:
+        if os.path.exists(stored_path):
+            os.remove(stored_path)
+        raise
+    except Exception as exc:
+        if os.path.exists(stored_path):
+            os.remove(stored_path)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Thumbnail upload failed: {str(exc)[:200]}"
+        )
+
+    if total == 0:
+        if os.path.exists(stored_path):
+            os.remove(stored_path)
+        raise HTTPException(status_code=400, detail="No image data was received.")
+
+    conn = db()
+    conn.execute(
+        """
+        INSERT INTO thumbnails (
+            thumb_id, original_filename, stored_path, file_size
+        ) VALUES (?, ?, ?, ?)
+        """,
+        (thumb_id, original_filename, stored_path, total)
+    )
+    conn.commit()
+    conn.close()
+
+    return {
+        "thumb_id": thumb_id,
+        "original_filename": original_filename,
+        "file_size": total,
+        "status": "stored",
+        "message": (
+            "Thumbnail received. Use set_video_thumbnail with this thumb_id "
+            "and the target youtube_video_id."
+        )
+    }
+
+
 # ============================================================
 # VIDEO PUBLISHING — MCP TOOLS
 # prepare = store metadata + hold for approval (never publishes)
@@ -1874,6 +1978,67 @@ def reject_video_upload(upload_id: str) -> dict:
         "status": "rejected",
         "upload_id": upload_id,
         "message": "Upload rejected. It will not be published."
+    }
+
+
+@mcp_server.tool()
+def set_video_thumbnail(
+    channel_id: str,
+    youtube_video_id: str,
+    thumb_id: str
+) -> dict:
+    """
+    Set a custom thumbnail on an already-published YouTube video.
+    Upload the image first via the /upload-thumbnail endpoint to get a thumb_id.
+    The video must belong to the given connected channel.
+    """
+    conn = db()
+    row = conn.execute(
+        "SELECT stored_path FROM thumbnails WHERE thumb_id = ?",
+        (thumb_id,)
+    ).fetchone()
+
+    if not row:
+        conn.close()
+        raise ValueError("Unknown thumb_id. Upload the thumbnail first.")
+
+    stored_path = row[0]
+
+    ch = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+    conn.close()
+
+    if not ch:
+        raise ValueError("This channel is not connected.")
+
+    if not stored_path or not os.path.exists(stored_path):
+        raise ValueError("The thumbnail file is missing on the server. Upload it again.")
+
+    creds = get_channel_credentials(channel_id)
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+    try:
+        media = MediaFileUpload(stored_path, resumable=False)
+        youtube.thumbnails().set(
+            videoId=youtube_video_id,
+            media_body=media
+        ).execute()
+    except Exception as exc:
+        raise ValueError(
+            "Could not set the thumbnail. The channel may need to be verified "
+            "for custom thumbnails, or the video id may be wrong. Details: "
+            + str(exc)[:400]
+        )
+
+    return {
+        "status": "thumbnail_set",
+        "channel": ch[0],
+        "youtube_video_id": youtube_video_id,
+        "youtube_url": f"https://www.youtube.com/watch?v={youtube_video_id}",
+        "thumbnail_file": os.path.basename(stored_path),
+        "message": "Custom thumbnail set successfully."
     }
 
 
