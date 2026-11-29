@@ -1,7 +1,9 @@
+import html
 import os
 import json
 import sqlite3
 import hmac
+import secrets
 from pathlib import Path
 from urllib.parse import urlencode
 from contextlib import asynccontextmanager
@@ -127,9 +129,11 @@ async def normalize_mcp_endpoint(request: Request, call_next):
 app.mount("/mcp", BearerTokenMiddleware(mcp_http_app))
 
 
+
 def db():
     Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
+
     conn.execute("""
         CREATE TABLE IF NOT EXISTS channel_tokens (
             channel_id TEXT PRIMARY KEY,
@@ -139,8 +143,22 @@ def db():
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_replies (
+            approval_token TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            comment_id TEXT NOT NULL,
+            reply_text TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            published_reply_id TEXT
+        )
+    """)
+
     conn.commit()
     return conn
+
 
 def cipher():
     return Fernet(os.environ["TOKEN_ENCRYPTION_KEY"].encode())
@@ -1201,3 +1219,113 @@ def get_comment_replies(channel_id: str, comment_id: str) -> dict:
         comment_id,
         _mcp_internal_request()
     )
+
+
+# ============================================================
+# COMMENT REPLY DRAFTING — NO PUBLISHING
+# ============================================================
+
+@mcp_server.tool()
+def prepare_comment_reply(
+    channel_id: str,
+    comment_id: str,
+    reply_text: str
+) -> dict:
+    """
+    Prepare a YouTube comment reply for human approval.
+    This tool NEVER publishes a reply.
+    """
+
+    reply_text = reply_text.strip()
+
+    if not reply_text:
+        raise ValueError("Reply text cannot be empty.")
+
+    if len(reply_text) > 10000:
+        raise ValueError("Reply text exceeds the allowed length.")
+
+    # Confirm that the channel is connected.
+    conn = db()
+
+    row = conn.execute(
+        """
+        SELECT channel_title
+        FROM channel_tokens
+        WHERE channel_id = ?
+        """,
+        (channel_id,)
+    ).fetchone()
+
+    conn.close()
+
+    if not row:
+        raise ValueError("This channel is not connected.")
+
+    channel_title = row[0]
+
+    # Verify that the comment exists and belongs to this channel.
+    creds = get_channel_credentials(channel_id)
+
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=creds,
+        cache_discovery=False
+    )
+
+    response = youtube.comments().list(
+        part="snippet",
+        id=comment_id
+    ).execute()
+
+    items = response.get("items", [])
+
+    if not items:
+        raise ValueError("Comment not found.")
+
+    comment = items[0]
+    comment_snippet = comment.get("snippet", {})
+
+    if comment_snippet.get("channelId") != channel_id:
+        raise ValueError("Comment does not belong to this channel.")
+
+    # Generate a secure, unique approval token.
+    approval_token = secrets.token_urlsafe(32)
+
+    conn = db()
+
+    conn.execute(
+        """
+        INSERT INTO pending_replies (
+            approval_token,
+            channel_id,
+            comment_id,
+            reply_text,
+            status
+        )
+        VALUES (?, ?, ?, ?, 'pending')
+        """,
+        (
+            approval_token,
+            channel_id,
+            comment_id,
+            reply_text
+        )
+    )
+
+    conn.commit()
+    conn.close()
+
+    return {
+        "status": "pending_approval",
+        "channel": channel_title,
+        "comment_id": comment_id,
+        "comment_author": comment_snippet.get("authorDisplayName"),
+        "original_comment": comment_snippet.get("textDisplay"),
+        "proposed_reply": reply_text,
+        "message": (
+            "Reply saved for review. Nothing has been published. "
+            "Sign in to your YouTube MCP Manager and open "
+            "/reply-approvals to review it."
+        )
+    }
