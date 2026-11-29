@@ -25,3 +25,31 @@ Security:
 - Keep the service private to you; before real use, add authentication/access control
   to the dashboard and MCP endpoint.
 - Google OAuth Testing-mode refresh tokens for external apps can expire after 7 days.
+
+## Video upload and publishing
+
+Videos are published to YouTube directly from Claude, with explicit approval in
+the conversation. The file itself travels over a normal authenticated HTTPS
+upload (MCP cannot carry large binaries), and the metadata/approval/publishing
+flow over MCP tools.
+
+Workflow:
+1. Claude Code runs `tools/upload_to_railway.py "C:\path\to\video.mp4"` on the
+   PC. It streams the file to `POST /upload` and returns an `upload_id`.
+2. MCP tool `prepare_video_upload(upload_id, channel_id, title, ...)` stores the
+   metadata and returns an `approval_token`. Nothing is published.
+3. Claude shows the details and asks you to approve.
+4. After your explicit approval, `publish_approved_video(upload_id,
+   approval_token, confirm=true)` uploads it to YouTube as `public` and returns
+   the URL. Other tools: `list_pending_video_uploads`, `get_video_upload_status`,
+   `reject_video_upload`.
+
+Railway variable required:
+- `UPLOAD_TOKEN`: a long random string. Set the same value on the PC (environment
+  variable `UPLOAD_TOKEN`) so the uploader can authenticate. Generate with
+  `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+Optional Railway variables: `UPLOAD_DIR` (default `/data/uploads`),
+`MAX_UPLOAD_MB` (default `2048`).
+
+The admin page `/video-uploads` is a read-only monitor; approval stays in chat.

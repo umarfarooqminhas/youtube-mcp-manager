@@ -14,6 +14,7 @@ from fastapi.responses import RedirectResponse, JSONResponse, HTMLResponse
 from starlette.middleware.sessions import SessionMiddleware
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 
@@ -29,6 +30,12 @@ SCOPES = [
     "https://www.googleapis.com/auth/youtube.force-ssl",
     "https://www.googleapis.com/auth/yt-analytics.readonly",
 ]
+
+# Video upload storage (Railway persistent volume at /data)
+UPLOAD_DIR = os.getenv("UPLOAD_DIR", "/data/uploads")
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "2048")) * 1024 * 1024
+ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".webm", ".avi", ".mkv", ".m4v"}
+DEFAULT_CATEGORY_ID = "22"  # YouTube "People & Blogs"
 
 
 # MCP server
@@ -156,6 +163,29 @@ def db():
         )
     """)
 
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS video_uploads (
+            upload_id TEXT PRIMARY KEY,
+            original_filename TEXT,
+            stored_path TEXT NOT NULL,
+            file_size INTEGER,
+            uploaded_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            channel_id TEXT,
+            title TEXT,
+            description TEXT,
+            tags TEXT,
+            category_id TEXT,
+            privacy_status TEXT DEFAULT 'public',
+            approval_token TEXT,
+            status TEXT NOT NULL DEFAULT 'uploaded',
+            youtube_video_id TEXT,
+            youtube_url TEXT,
+            error_detail TEXT,
+            prepared_at TEXT,
+            published_at TEXT
+        )
+    """)
+
     conn.commit()
     return conn
 
@@ -187,6 +217,8 @@ def home(request: Request):
     <p>OAuth bridge is running.</p>
     <p><a href="/auth/google">Connect a YouTube channel</a></p>
     <p><a href="/channels">View connected channels</a></p>
+    <p><a href="/reply-approvals">Comment reply approvals</a></p>
+    <p><a href="/video-uploads">Video uploads (monitoring)</a></p>
     <p><a href="/logout">Sign out</a></p>
     """)
 
@@ -1545,4 +1577,519 @@ def reject_comment_reply(
         "/reply-approvals",
         status_code=303
     )
+
+
+# ============================================================
+# VIDEO UPLOAD — LOCAL FILE TRANSFER ENDPOINT
+# Authenticated with its own UPLOAD_TOKEN (separate from the
+# MCP token). The local uploader script streams the file here.
+# ============================================================
+
+def _safe_video_extension(filename: str) -> str:
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext not in ALLOWED_VIDEO_EXT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{ext}'. Allowed: {sorted(ALLOWED_VIDEO_EXT)}"
+        )
+    return ext
+
+
+@app.post("/upload")
+async def upload_video(request: Request):
+    """Receive a streamed video file from the local uploader and store it on /data."""
+    expected = os.environ.get("UPLOAD_TOKEN", "")
+    authorization = request.headers.get("authorization", "")
+    supplied = authorization[7:] if authorization.startswith("Bearer ") else ""
+
+    if not expected or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized upload.")
+
+    # Never trust the client filename for a path: keep the basename only.
+    original_filename = os.path.basename(
+        request.headers.get("x-filename", "video.mp4")
+    )
+    ext = _safe_video_extension(original_filename)
+
+    declared = request.headers.get("content-length")
+    limit_mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+    if declared and declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"File exceeds the {limit_mb} MB limit."
+        )
+
+    upload_id = secrets.token_urlsafe(16)
+    Path(UPLOAD_DIR).mkdir(parents=True, exist_ok=True)
+    stored_path = os.path.join(UPLOAD_DIR, f"{upload_id}{ext}")
+
+    total = 0
+    try:
+        with open(stored_path, "wb") as f:
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File exceeds the {limit_mb} MB limit."
+                    )
+                f.write(chunk)
+    except HTTPException:
+        if os.path.exists(stored_path):
+            os.remove(stored_path)
+        raise
+    except Exception as exc:
+        if os.path.exists(stored_path):
+            os.remove(stored_path)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Upload failed: {str(exc)[:200]}"
+        )
+
+    if total == 0:
+        if os.path.exists(stored_path):
+            os.remove(stored_path)
+        raise HTTPException(status_code=400, detail="No file data was received.")
+
+    conn = db()
+    conn.execute(
+        """
+        INSERT INTO video_uploads (
+            upload_id, original_filename, stored_path, file_size, status
+        ) VALUES (?, ?, ?, ?, 'uploaded')
+        """,
+        (upload_id, original_filename, stored_path, total)
+    )
+    conn.commit()
+    conn.close()
+
+    return {
+        "upload_id": upload_id,
+        "original_filename": original_filename,
+        "file_size": total,
+        "status": "uploaded",
+        "message": (
+            "Video received and stored. Next, call prepare_video_upload "
+            "with this upload_id to set the publishing details."
+        )
+    }
+
+
+# ============================================================
+# VIDEO PUBLISHING — MCP TOOLS
+# prepare = store metadata + hold for approval (never publishes)
+# publish = only runs with the approval_token AND confirm=true
+# ============================================================
+
+@mcp_server.tool()
+def prepare_video_upload(
+    upload_id: str,
+    channel_id: str,
+    title: str,
+    description: str = "",
+    tags: list = None,
+    category_id: str = DEFAULT_CATEGORY_ID,
+    privacy_status: str = "public"
+) -> dict:
+    """
+    Prepare an already-uploaded video for publishing and hold it for approval.
+    This tool NEVER publishes. It stores the metadata and returns an approval_token.
+    Publishing happens only via publish_approved_video after the user approves.
+    """
+    title = (title or "").strip()
+    if not title:
+        raise ValueError("Title is required.")
+    if len(title) > 100:
+        raise ValueError("Title must be 100 characters or fewer (YouTube limit).")
+    if len(description or "") > 5000:
+        raise ValueError("Description must be 5000 characters or fewer (YouTube limit).")
+    if privacy_status not in ("public", "unlisted", "private"):
+        raise ValueError("privacy_status must be public, unlisted or private.")
+    tags = tags or []
+    if not isinstance(tags, list):
+        raise ValueError("tags must be a list of strings.")
+
+    conn = db()
+    row = conn.execute(
+        "SELECT status, stored_path, original_filename FROM video_uploads WHERE upload_id = ?",
+        (upload_id,)
+    ).fetchone()
+
+    if not row:
+        conn.close()
+        raise ValueError("Unknown upload_id. Upload the file first.")
+
+    status, stored_path, original_filename = row
+
+    if status in ("publishing", "published"):
+        conn.close()
+        raise ValueError(f"This upload is already '{status}' and cannot be re-prepared.")
+
+    if not stored_path or not os.path.exists(stored_path):
+        conn.close()
+        raise ValueError("The uploaded file is missing on the server. Please upload it again.")
+
+    ch = conn.execute(
+        "SELECT channel_title FROM channel_tokens WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchone()
+
+    if not ch:
+        conn.close()
+        raise ValueError("This channel is not connected.")
+
+    channel_title = ch[0]
+    approval_token = secrets.token_urlsafe(32)
+
+    conn.execute(
+        """
+        UPDATE video_uploads
+        SET channel_id = ?, title = ?, description = ?, tags = ?,
+            category_id = ?, privacy_status = ?, approval_token = ?,
+            status = 'pending_approval', prepared_at = CURRENT_TIMESTAMP,
+            error_detail = NULL
+        WHERE upload_id = ?
+        """,
+        (
+            channel_id, title, description or "", json.dumps(tags),
+            category_id or DEFAULT_CATEGORY_ID, privacy_status,
+            approval_token, upload_id
+        )
+    )
+    conn.commit()
+    conn.close()
+
+    return {
+        "status": "pending_approval",
+        "upload_id": upload_id,
+        "approval_token": approval_token,
+        "channel": channel_title,
+        "channel_id": channel_id,
+        "title": title,
+        "description": description or "",
+        "tags": tags,
+        "category_id": category_id or DEFAULT_CATEGORY_ID,
+        "privacy_status": privacy_status,
+        "video_file": original_filename,
+        "message": (
+            "Metadata saved. NOTHING has been published. Show these details to the "
+            "user and ask for explicit approval. Only after the user approves, call "
+            "publish_approved_video with this approval_token and confirm=true."
+        )
+    }
+
+
+@mcp_server.tool()
+def list_pending_video_uploads() -> dict:
+    """List all videos that are prepared and awaiting approval to publish."""
+    conn = db()
+    rows = conn.execute(
+        """
+        SELECT upload_id, channel_id, title, privacy_status,
+               original_filename, file_size, prepared_at
+        FROM video_uploads
+        WHERE status = 'pending_approval'
+        ORDER BY prepared_at DESC
+        """
+    ).fetchall()
+    titles = dict(
+        conn.execute("SELECT channel_id, channel_title FROM channel_tokens").fetchall()
+    )
+    conn.close()
+
+    pending = []
+    for upload_id, channel_id, title, privacy, fname, size, prepared_at in rows:
+        pending.append({
+            "upload_id": upload_id,
+            "channel_id": channel_id,
+            "channel": titles.get(channel_id, channel_id),
+            "title": title,
+            "privacy_status": privacy,
+            "video_file": fname,
+            "file_size_mb": round((size or 0) / (1024 * 1024), 1),
+            "prepared_at": prepared_at
+        })
+
+    return {"pending_count": len(pending), "pending_uploads": pending}
+
+
+@mcp_server.tool()
+def get_video_upload_status(upload_id: str) -> dict:
+    """Get the full current status and details of one video upload."""
+    conn = db()
+    row = conn.execute(
+        """
+        SELECT upload_id, original_filename, file_size, channel_id, title,
+               description, tags, category_id, privacy_status, status,
+               youtube_video_id, youtube_url, error_detail,
+               uploaded_at, prepared_at, published_at
+        FROM video_uploads
+        WHERE upload_id = ?
+        """,
+        (upload_id,)
+    ).fetchone()
+    conn.close()
+
+    if not row:
+        raise ValueError("Unknown upload_id.")
+
+    keys = [
+        "upload_id", "original_filename", "file_size", "channel_id", "title",
+        "description", "tags", "category_id", "privacy_status", "status",
+        "youtube_video_id", "youtube_url", "error_detail",
+        "uploaded_at", "prepared_at", "published_at"
+    ]
+    data = dict(zip(keys, row))
+
+    if data.get("tags"):
+        try:
+            data["tags"] = json.loads(data["tags"])
+        except Exception:
+            pass
+
+    return data
+
+
+@mcp_server.tool()
+def reject_video_upload(upload_id: str) -> dict:
+    """Mark a prepared video as rejected so it will not be published."""
+    conn = db()
+    updated = conn.execute(
+        """
+        UPDATE video_uploads
+        SET status = 'rejected'
+        WHERE upload_id = ? AND status = 'pending_approval'
+        """,
+        (upload_id,)
+    )
+    conn.commit()
+    conn.close()
+
+    if updated.rowcount != 1:
+        raise ValueError(
+            "No pending upload with that id (already published, rejected, or unknown)."
+        )
+
+    return {
+        "status": "rejected",
+        "upload_id": upload_id,
+        "message": "Upload rejected. It will not be published."
+    }
+
+
+@mcp_server.tool()
+def publish_approved_video(
+    upload_id: str,
+    approval_token: str,
+    confirm: bool = False
+) -> dict:
+    """
+    Publish a prepared video to YouTube. Requires the approval_token returned by
+    prepare_video_upload AND confirm=true. Only call this after the user has
+    explicitly approved publishing in the conversation.
+    """
+    if confirm is not True:
+        raise ValueError(
+            "Refusing to publish: confirm must be true, and only after the user "
+            "has explicitly approved this specific video."
+        )
+
+    conn = db()
+    row = conn.execute(
+        """
+        SELECT channel_id, title, description, tags, category_id,
+               privacy_status, stored_path, approval_token, status
+        FROM video_uploads
+        WHERE upload_id = ?
+        """,
+        (upload_id,)
+    ).fetchone()
+
+    if not row:
+        conn.close()
+        raise ValueError("Unknown upload_id.")
+
+    (channel_id, title, description, tags_json, category_id,
+     privacy_status, stored_path, stored_token, status) = row
+
+    if status != "pending_approval":
+        conn.close()
+        raise ValueError(f"Upload is '{status}', not awaiting approval. Cannot publish.")
+
+    if not stored_token or not hmac.compare_digest(approval_token or "", stored_token):
+        conn.close()
+        raise ValueError("Invalid approval token. Re-run prepare_video_upload.")
+
+    if not title or not channel_id:
+        conn.close()
+        raise ValueError("Missing title or channel. Re-run prepare_video_upload.")
+
+    if not stored_path or not os.path.exists(stored_path):
+        conn.close()
+        raise ValueError("The uploaded file is missing on the server. Please upload it again.")
+
+    # Lock against duplicate or concurrent publishing.
+    locked = conn.execute(
+        """
+        UPDATE video_uploads
+        SET status = 'publishing'
+        WHERE upload_id = ? AND status = 'pending_approval'
+        """,
+        (upload_id,)
+    )
+    if locked.rowcount != 1:
+        conn.close()
+        raise ValueError("This upload is already being published or was processed.")
+    conn.commit()
+    conn.close()
+
+    try:
+        creds = get_channel_credentials(channel_id)
+        youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+        try:
+            tags = json.loads(tags_json) if tags_json else []
+        except Exception:
+            tags = []
+
+        body = {
+            "snippet": {
+                "title": title,
+                "description": description or "",
+                "tags": tags,
+                "categoryId": category_id or DEFAULT_CATEGORY_ID,
+            },
+            "status": {
+                "privacyStatus": privacy_status or "public",
+                "selfDeclaredMadeForKids": False,
+            },
+        }
+
+        media = MediaFileUpload(
+            stored_path,
+            chunksize=8 * 1024 * 1024,
+            resumable=True
+        )
+
+        insert_request = youtube.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=media
+        )
+
+        response = None
+        while response is None:
+            _progress, response = insert_request.next_chunk()
+
+        video_id = response.get("id")
+        if not video_id:
+            raise RuntimeError("YouTube did not return a video ID.")
+
+        video_url = f"https://www.youtube.com/watch?v={video_id}"
+
+        conn = db()
+        conn.execute(
+            """
+            UPDATE video_uploads
+            SET status = 'published', youtube_video_id = ?, youtube_url = ?,
+                published_at = CURRENT_TIMESTAMP, error_detail = NULL
+            WHERE upload_id = ?
+            """,
+            (video_id, video_url, upload_id)
+        )
+        conn.commit()
+        conn.close()
+
+        return {
+            "status": "published",
+            "upload_id": upload_id,
+            "youtube_video_id": video_id,
+            "youtube_url": video_url,
+            "privacy_status": privacy_status or "public",
+            "message": "Video published successfully."
+        }
+
+    except Exception as exc:
+        detail = str(exc)[:500]
+        conn = db()
+        conn.execute(
+            """
+            UPDATE video_uploads
+            SET status = 'error', error_detail = ?
+            WHERE upload_id = ? AND status = 'publishing'
+            """,
+            (detail, upload_id)
+        )
+        conn.commit()
+        conn.close()
+
+        raise ValueError(
+            "Publishing could not be confirmed. The upload is marked 'error' to "
+            "avoid an accidental duplicate. Check YouTube Studio before retrying. "
+            "Details: " + detail
+        )
+
+
+# ============================================================
+# ADMIN BACKUP PAGE — read-only monitoring of video uploads
+# Approval happens in the Claude conversation, not here.
+# ============================================================
+
+@app.get("/video-uploads")
+def video_uploads_page(request: Request):
+    require_admin(request)
+
+    conn = db()
+    rows = conn.execute(
+        """
+        SELECT upload_id, channel_id, title, status, privacy_status,
+               original_filename, file_size, youtube_url, error_detail,
+               uploaded_at, published_at
+        FROM video_uploads
+        ORDER BY uploaded_at DESC
+        """
+    ).fetchall()
+    conn.close()
+
+    body = ""
+    for (upload_id, channel_id, title, status, privacy, fname,
+         size, yt_url, error_detail, uploaded_at, published_at) in rows:
+        size_mb = round((size or 0) / (1024 * 1024), 1)
+        link = (
+            f'<a href="{html.escape(yt_url)}">{html.escape(yt_url)}</a>'
+            if yt_url else ""
+        )
+        body += f"""
+        <tr>
+            <td>{html.escape(uploaded_at or "")}</td>
+            <td>{html.escape(title or "(not prepared)")}</td>
+            <td>{html.escape(fname or "")} ({size_mb} MB)</td>
+            <td>{html.escape(channel_id or "")}</td>
+            <td><b>{html.escape(status or "")}</b></td>
+            <td>{html.escape(privacy or "")}</td>
+            <td>{link}</td>
+            <td>{html.escape((error_detail or "")[:200])}</td>
+        </tr>
+        """
+
+    if not body:
+        body = '<tr><td colspan="8">No video uploads yet.</td></tr>'
+
+    return HTMLResponse(f"""
+    <html>
+    <head><title>Video uploads</title></head>
+    <body style="font-family:Arial;max-width:1100px;margin:40px auto;padding:20px;">
+        <h2>Video uploads (monitoring)</h2>
+        <p>Read-only. Approval and publishing happen in the Claude conversation.</p>
+        <p><a href="/">Back to manager</a></p>
+        <table border="1" cellpadding="8" cellspacing="0" style="border-collapse:collapse;width:100%;">
+            <tr>
+                <th>Uploaded</th><th>Title</th><th>File</th><th>Channel</th>
+                <th>Status</th><th>Privacy</th><th>YouTube URL</th><th>Error</th>
+            </tr>
+            {body}
+        </table>
+    </body>
+    </html>
+    """)
 
