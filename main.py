@@ -1329,3 +1329,220 @@ def prepare_comment_reply(
             "/reply-approvals to review it."
         )
     }
+
+
+# ============================================================
+# ADMIN REPLY APPROVAL PAGE
+# ============================================================
+
+@app.get("/reply-approvals")
+def reply_approvals(request: Request):
+    require_admin(request)
+
+    conn = db()
+    rows = conn.execute("""
+        SELECT
+            approval_token,
+            channel_id,
+            comment_id,
+            reply_text,
+            created_at
+        FROM pending_replies
+        WHERE status = 'pending'
+        ORDER BY created_at DESC
+    """).fetchall()
+    conn.close()
+
+    items = ""
+
+    for token, channel_id, comment_id, reply_text, created_at in rows:
+        safe_token = html.escape(token)
+        safe_channel = html.escape(channel_id)
+        safe_comment = html.escape(comment_id)
+        safe_reply = html.escape(reply_text)
+        safe_date = html.escape(created_at or "")
+
+        items += f"""
+        <div style="border:1px solid #ccc;padding:16px;margin:16px 0;border-radius:8px;">
+            <p><b>Channel:</b> {safe_channel}</p>
+            <p><b>Comment ID:</b> {safe_comment}</p>
+            <p><b>Proposed reply:</b></p>
+            <blockquote>{safe_reply}</blockquote>
+            <p><small>Created: {safe_date}</small></p>
+
+            <form method="post" action="/reply-approvals/{safe_token}/approve"
+                  style="display:inline;">
+                <button type="submit"
+                        style="background:#16803c;color:white;padding:10px 18px;">
+                    Approve and publish
+                </button>
+            </form>
+
+            <form method="post" action="/reply-approvals/{safe_token}/reject"
+                  style="display:inline;margin-left:10px;">
+                <button type="submit"
+                        style="background:#b42318;color:white;padding:10px 18px;">
+                    Reject
+                </button>
+            </form>
+        </div>
+        """
+
+    if not items:
+        items = "<p>No replies are waiting for approval.</p>"
+
+    return HTMLResponse(f"""
+    <html>
+    <head><title>Reply approvals</title></head>
+    <body style="font-family:Arial;max-width:850px;margin:40px auto;padding:20px;">
+        <h2>YouTube Reply Approvals</h2>
+        <p>Review every proposed reply before publication.</p>
+        <p><a href="/">Back to manager</a></p>
+        {items}
+    </body>
+    </html>
+    """)
+
+# ============================================================
+# APPROVE AND PUBLISH A COMMENT REPLY
+# ============================================================
+
+@app.post("/reply-approvals/{approval_token}/approve")
+def approve_comment_reply(
+    approval_token: str,
+    request: Request
+):
+    require_admin(request)
+
+    conn = db()
+
+    row = conn.execute("""
+        SELECT channel_id, comment_id, reply_text
+        FROM pending_replies
+        WHERE approval_token = ?
+          AND status = 'pending'
+    """, (approval_token,)).fetchone()
+
+    if not row:
+        conn.close()
+        raise HTTPException(
+            status_code=404,
+            detail="Pending reply not found or already processed."
+        )
+
+    channel_id, comment_id, reply_text = row
+
+    # Lock this approval against duplicate submissions.
+    updated = conn.execute("""
+        UPDATE pending_replies
+        SET status = 'publishing'
+        WHERE approval_token = ?
+          AND status = 'pending'
+    """, (approval_token,))
+
+    if updated.rowcount != 1:
+        conn.close()
+        raise HTTPException(
+            status_code=409,
+            detail="This reply has already been processed."
+        )
+
+    conn.commit()
+    conn.close()
+
+    try:
+        creds = get_channel_credentials(channel_id)
+
+        youtube = build(
+            "youtube",
+            "v3",
+            credentials=creds,
+            cache_discovery=False
+        )
+
+        response = youtube.comments().insert(
+            part="snippet",
+            body={
+                "snippet": {
+                    "parentId": comment_id,
+                    "textOriginal": reply_text
+                }
+            }
+        ).execute()
+
+        published_reply_id = response.get("id")
+
+        if not published_reply_id:
+            raise RuntimeError("YouTube did not return a reply ID.")
+
+        conn = db()
+        conn.execute("""
+            UPDATE pending_replies
+            SET status = 'published',
+                published_reply_id = ?
+            WHERE approval_token = ?
+        """, (published_reply_id, approval_token))
+        conn.commit()
+        conn.close()
+
+        return RedirectResponse(
+            "/reply-approvals",
+            status_code=303
+        )
+
+    except Exception as exc:
+        conn = db()
+        conn.execute("""
+            UPDATE pending_replies
+            SET status = 'error'
+            WHERE approval_token = ?
+              AND status = 'publishing'
+        """, (approval_token,))
+        conn.commit()
+        conn.close()
+
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Reply publication could not be confirmed. "
+                "The reply has been marked as error to prevent "
+                "an accidental duplicate. Check YouTube before retrying. "
+                + str(exc)[:200]
+            )
+        )
+
+
+# ============================================================
+# REJECT A COMMENT REPLY
+# ============================================================
+
+@app.post("/reply-approvals/{approval_token}/reject")
+def reject_comment_reply(
+    approval_token: str,
+    request: Request
+):
+    require_admin(request)
+
+    conn = db()
+
+    updated = conn.execute("""
+        UPDATE pending_replies
+        SET status = 'rejected'
+        WHERE approval_token = ?
+          AND status = 'pending'
+    """, (approval_token,))
+
+    conn.commit()
+    conn.close()
+
+    if updated.rowcount != 1:
+        raise HTTPException(
+            status_code=404,
+            detail="Pending reply not found or already processed."
+        )
+
+    return RedirectResponse(
+        "/reply-approvals",
+        status_code=303
+    )
+
