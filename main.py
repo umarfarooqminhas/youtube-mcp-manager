@@ -2,6 +2,7 @@ import html
 import os
 import json
 import sqlite3
+import re
 import hmac
 import secrets
 import statistics
@@ -1408,6 +1409,263 @@ def find_outliers(channel: str, multiplier: float = 2.0) -> dict:
         "multiplier": multiplier,
         "outlier_count": len(outliers),
         "outliers": outliers,
+    }
+
+
+def _video_id(s: str) -> str:
+    """Accept a YouTube video ID or any common URL and return the 11-char ID."""
+    s = (s or "").strip()
+    if not s:
+        raise HTTPException(status_code=400, detail="video ID or URL is required.")
+    m = re.search(r"(?:v=|youtu\.be/|/shorts/|/embed/)([A-Za-z0-9_-]{11})", s)
+    if m:
+        return m.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", s):
+        return s
+    raise HTTPException(status_code=400, detail="Could not parse a video ID from that input.")
+
+
+@mcp_server.tool()
+def search_youtube(
+    query: str,
+    kind: str = "video",
+    max_results: int = 25,
+    order: str = "relevance",
+) -> dict:
+    """
+    Search YouTube for videos or channels by keyword. kind: 'video' or 'channel'.
+    order: relevance|date|viewCount|rating. Videos are returned with view/like/
+    comment counts, sorted by views. Costs ~101 YouTube Data API units per call.
+    """
+    query = (query or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required.")
+    if kind not in ("video", "channel"):
+        raise HTTPException(status_code=400, detail="kind must be 'video' or 'channel'.")
+    max_results = max(1, min(int(max_results), 50))
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    resp = youtube.search().list(
+        part="snippet", q=query, type=kind, order=order, maxResults=max_results
+    ).execute()
+
+    results = []
+    ids = []
+    for it in resp.get("items", []):
+        sn = it["snippet"]
+        if kind == "video":
+            vid = it["id"]["videoId"]
+            ids.append(vid)
+            results.append({
+                "video_id": vid,
+                "title": sn["title"],
+                "channel": sn["channelTitle"],
+                "channel_id": sn["channelId"],
+                "published_at": sn["publishedAt"],
+                "url": f"https://www.youtube.com/watch?v={vid}",
+            })
+        else:
+            cid = it["id"]["channelId"]
+            results.append({
+                "channel_id": cid,
+                "title": sn["title"],
+                "description": sn.get("description", ""),
+                "url": f"https://www.youtube.com/channel/{cid}",
+            })
+
+    if kind == "video" and ids:
+        stats = youtube.videos().list(
+            part="statistics", id=",".join(ids)
+        ).execute().get("items", [])
+        sm = {v["id"]: v.get("statistics", {}) for v in stats}
+        for r in results:
+            st = sm.get(r["video_id"], {})
+            r["views"] = int(st.get("viewCount", 0))
+            r["likes"] = int(st.get("likeCount", 0))
+            r["comments"] = int(st.get("commentCount", 0))
+        results.sort(key=lambda r: r["views"], reverse=True)
+
+    return {"query": query, "kind": kind, "count": len(results), "results": results}
+
+
+@mcp_server.tool()
+def trending_videos(
+    region_code: str = "US",
+    category_id: str = None,
+    max_results: int = 25,
+) -> dict:
+    """
+    The most popular videos right now for a region (e.g. 'US', 'GB', 'PK') and an
+    optional YouTube category ID. Good for spotting what's hot. ~1 Data API unit.
+    """
+    max_results = max(1, min(int(max_results), 50))
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    kw = dict(
+        part="snippet,statistics",
+        chart="mostPopular",
+        regionCode=region_code,
+        maxResults=max_results,
+    )
+    if category_id:
+        kw["videoCategoryId"] = str(category_id)
+
+    resp = youtube.videos().list(**kw).execute()
+    out = []
+    for v in resp.get("items", []):
+        sn = v["snippet"]
+        st = v.get("statistics", {})
+        out.append({
+            "video_id": v["id"],
+            "title": sn["title"],
+            "channel": sn["channelTitle"],
+            "published_at": sn["publishedAt"],
+            "views": int(st.get("viewCount", 0)),
+            "url": f"https://www.youtube.com/watch?v={v['id']}",
+        })
+    return {"region": region_code, "category_id": category_id, "count": len(out), "videos": out}
+
+
+@mcp_server.tool()
+def analyze_video(video: str) -> dict:
+    """
+    Breakdown of any public video: views, likes, comments, engagement rate,
+    duration, description and (for videos you own) tags. `video` is a video ID or
+    URL. ~1 Data API unit.
+    """
+    vid = _video_id(video)
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    items = youtube.videos().list(
+        part="snippet,statistics,contentDetails", id=vid
+    ).execute().get("items", [])
+    if not items:
+        raise HTTPException(status_code=404, detail="Video not found.")
+
+    v = items[0]
+    sn = v["snippet"]
+    st = v.get("statistics", {})
+    views = int(st.get("viewCount", 0))
+    likes = int(st.get("likeCount", 0))
+    comments = int(st.get("commentCount", 0))
+    engagement = round((likes + comments) / views * 100, 2) if views else 0
+
+    return {
+        "video_id": vid,
+        "title": sn["title"],
+        "channel": sn["channelTitle"],
+        "channel_id": sn["channelId"],
+        "published_at": sn["publishedAt"],
+        "duration": v["contentDetails"]["duration"],
+        "views": views,
+        "likes": likes,
+        "comments": comments,
+        "engagement_rate_pct": engagement,
+        "tags": sn.get("tags", []),
+        "description": sn.get("description", ""),
+        "url": f"https://www.youtube.com/watch?v={vid}",
+    }
+
+
+@mcp_server.tool()
+def audit_channel(channel: str) -> dict:
+    """
+    Overview of any public channel: subscribers, total views/videos, recent upload
+    cadence, and recent-video view averages with the top recent videos. `channel`
+    is a channel ID (UC...) or a handle (@name). Recent window = latest 50 uploads.
+    ~3 Data API units.
+    """
+    channel = (channel or "").strip()
+    if not channel:
+        raise HTTPException(status_code=400, detail="channel ID or @handle is required.")
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    if channel.startswith("UC") and " " not in channel:
+        meta = youtube.channels().list(
+            part="snippet,statistics,contentDetails", id=channel
+        ).execute()
+    else:
+        handle = channel if channel.startswith("@") else "@" + channel
+        meta = youtube.channels().list(
+            part="snippet,statistics,contentDetails", forHandle=handle
+        ).execute()
+
+    items = meta.get("items", [])
+    if not items:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    ch = items[0]
+    st = ch.get("statistics", {})
+    uploads = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+
+    pl = youtube.playlistItems().list(
+        part="contentDetails", playlistId=uploads, maxResults=50
+    ).execute()
+    vids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+
+    recent = []
+    if vids:
+        vs = youtube.videos().list(
+            part="snippet,statistics", id=",".join(vids)
+        ).execute().get("items", [])
+        for v in vs:
+            recent.append({
+                "video_id": v["id"],
+                "title": v["snippet"]["title"],
+                "published_at": v["snippet"]["publishedAt"],
+                "views": int(v.get("statistics", {}).get("viewCount", 0)),
+            })
+
+    views_list = [r["views"] for r in recent]
+    cadence = None
+    dates = sorted(r["published_at"] for r in recent)
+    if len(dates) >= 2:
+        from datetime import datetime
+        d0 = datetime.fromisoformat(dates[0].replace("Z", "+00:00"))
+        d1 = datetime.fromisoformat(dates[-1].replace("Z", "+00:00"))
+        span_weeks = max((d1 - d0).days, 1) / 7
+        cadence = round(len(dates) / span_weeks, 2)  # uploads per week
+
+    top = sorted(recent, key=lambda r: r["views"], reverse=True)[:5]
+
+    return {
+        "channel": ch["snippet"]["title"],
+        "channel_id": ch["id"],
+        "subscribers": int(st.get("subscriberCount", 0)),
+        "total_views": int(st.get("viewCount", 0)),
+        "total_videos": int(st.get("videoCount", 0)),
+        "recent_sample": len(recent),
+        "recent_avg_views": int(statistics.mean(views_list)) if views_list else 0,
+        "recent_median_views": int(statistics.median(views_list)) if views_list else 0,
+        "uploads_per_week_recent": cadence,
+        "top_recent_videos": top,
+    }
+
+
+@mcp_server.tool()
+def estimate_earnings(
+    monthly_views: int,
+    rpm_low: float = 1.0,
+    rpm_high: float = 5.0,
+) -> dict:
+    """
+    Rough monthly ad-revenue range from a view count and an RPM range (USD earned
+    per 1000 monetized views). Estimate only — real RPM varies a lot by niche,
+    geography and season.
+    """
+    v = max(int(monthly_views), 0)
+    return {
+        "monthly_views": v,
+        "rpm_low": rpm_low,
+        "rpm_high": rpm_high,
+        "est_monthly_low_usd": round(v / 1000 * rpm_low, 2),
+        "est_monthly_high_usd": round(v / 1000 * rpm_high, 2),
     }
 
 
