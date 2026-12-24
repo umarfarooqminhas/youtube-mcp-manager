@@ -4,8 +4,10 @@ import json
 import sqlite3
 import hmac
 import secrets
+import statistics
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
+from urllib.request import urlopen, Request as UrlRequest
 from contextlib import asynccontextmanager
 
 from cryptography.fernet import Fernet
@@ -1266,6 +1268,147 @@ def get_comment_replies(channel_id: str, comment_id: str) -> dict:
         comment_id,
         _mcp_internal_request()
     )
+
+
+# ============================================================
+# CREATOR RESEARCH TOOLS — public data, read-only
+# ============================================================
+
+def _any_credentials():
+    """Credentials from any one connected channel, for public read-only API calls."""
+    conn = db()
+    row = conn.execute(
+        "SELECT channel_id FROM channel_tokens ORDER BY channel_title LIMIT 1"
+    ).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(
+            status_code=400,
+            detail="Connect at least one channel first (needed to call the YouTube API)."
+        )
+    return get_channel_credentials(row[0])
+
+
+@mcp_server.tool()
+def research_keywords(seed: str, deep: bool = False) -> dict:
+    """
+    Find real YouTube search phrases for a seed keyword using YouTube's public
+    autocomplete. Free — uses no YouTube Data API quota. Set deep=true to also
+    expand the seed with a-z for long-tail ideas (slower, still free).
+    Search volumes are NOT returned: YouTube exposes no official volume data.
+    """
+    seed = (seed or "").strip()
+    if not seed:
+        raise HTTPException(status_code=400, detail="seed keyword is required.")
+
+    def suggest(term):
+        url = (
+            "https://suggestqueries.google.com/complete/search"
+            "?client=firefox&ds=yt&q=" + quote(term)
+        )
+        req = UrlRequest(url, headers={"User-Agent": "youtube-mcp-manager"})
+        with urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        return data[1] if isinstance(data, list) and len(data) > 1 else []
+
+    ideas = []
+    seen = set()
+    terms = [seed]
+    if deep:
+        terms += [f"{seed} {c}" for c in "abcdefghijklmnopqrstuvwxyz"]
+
+    for term in terms:
+        try:
+            for s in suggest(term):
+                k = s.lower()
+                if k not in seen:
+                    seen.add(k)
+                    ideas.append(s)
+        except Exception:
+            continue  # skip a failed term, keep the rest
+
+    if not ideas:
+        raise HTTPException(
+            status_code=502,
+            detail="Autocomplete returned nothing; try another seed."
+        )
+
+    return {"seed": seed, "count": len(ideas), "keywords": ideas}
+
+
+@mcp_server.tool()
+def find_outliers(channel: str, multiplier: float = 2.0) -> dict:
+    """
+    Find a channel's breakout videos: recent uploads whose view count is at least
+    `multiplier`x the channel's median views. Works on ANY public channel.
+    `channel` is a channel ID (UC...) or a handle (@name). Looks at the latest
+    50 uploads only. Costs ~3 YouTube Data API units per call.
+    """
+    channel = (channel or "").strip()
+    if not channel:
+        raise HTTPException(status_code=400, detail="channel ID or @handle is required.")
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+
+    if channel.startswith("UC") and " " not in channel:
+        meta = youtube.channels().list(
+            part="contentDetails,snippet", id=channel
+        ).execute()
+    else:
+        handle = channel if channel.startswith("@") else "@" + channel
+        meta = youtube.channels().list(
+            part="contentDetails,snippet", forHandle=handle
+        ).execute()
+
+    items = meta.get("items", [])
+    if not items:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    ch = items[0]
+    uploads = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+
+    pl = youtube.playlistItems().list(
+        part="contentDetails", playlistId=uploads, maxResults=50
+    ).execute()
+    video_ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+    if not video_ids:
+        raise HTTPException(status_code=404, detail="Channel has no videos.")
+
+    stats = youtube.videos().list(
+        part="snippet,statistics", id=",".join(video_ids)
+    ).execute().get("items", [])
+
+    vids = []
+    for v in stats:
+        views = int(v.get("statistics", {}).get("viewCount", 0))
+        vids.append({
+            "video_id": v["id"],
+            "title": v["snippet"]["title"],
+            "published_at": v["snippet"]["publishedAt"],
+            "views": views,
+            "url": f"https://www.youtube.com/watch?v={v['id']}",
+        })
+
+    median = statistics.median([v["views"] for v in vids]) or 1
+    for v in vids:
+        v["vs_median"] = round(v["views"] / median, 2)
+
+    outliers = sorted(
+        [v for v in vids if v["views"] >= multiplier * median],
+        key=lambda v: v["vs_median"],
+        reverse=True,
+    )
+
+    return {
+        "channel": ch["snippet"]["title"],
+        "videos_analyzed": len(vids),
+        "median_views": int(median),
+        "multiplier": multiplier,
+        "outlier_count": len(outliers),
+        "outliers": outliers,
+    }
 
 
 # ============================================================
