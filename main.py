@@ -19,6 +19,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from googleapiclient.errors import HttpError
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 
@@ -1369,18 +1370,23 @@ def find_outliers(channel: str, multiplier: float = 2.0) -> dict:
         raise HTTPException(status_code=404, detail="Channel not found.")
 
     ch = items[0]
-    uploads = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+    uploads = ch.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
 
-    pl = youtube.playlistItems().list(
-        part="contentDetails", playlistId=uploads, maxResults=50
-    ).execute()
-    video_ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
-    if not video_ids:
-        raise HTTPException(status_code=404, detail="Channel has no videos.")
+    video_ids = []
+    if uploads:
+        try:
+            pl = youtube.playlistItems().list(
+                part="contentDetails", playlistId=uploads, maxResults=50
+            ).execute()
+            video_ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+        except HttpError:
+            video_ids = []  # uploads playlist missing/empty for a channel with no public videos
 
-    stats = youtube.videos().list(
-        part="snippet,statistics", id=",".join(video_ids)
-    ).execute().get("items", [])
+    stats = []
+    if video_ids:
+        stats = youtube.videos().list(
+            part="snippet,statistics", id=",".join(video_ids)
+        ).execute().get("items", [])
 
     vids = []
     for v in stats:
@@ -1392,6 +1398,9 @@ def find_outliers(channel: str, multiplier: float = 2.0) -> dict:
             "views": views,
             "url": f"https://www.youtube.com/watch?v={v['id']}",
         })
+
+    if not vids:
+        raise HTTPException(status_code=404, detail="Channel has no public videos to analyze.")
 
     median = statistics.median([v["views"] for v in vids]) or 1
     for v in vids:
@@ -1603,12 +1612,17 @@ def audit_channel(channel: str) -> dict:
 
     ch = items[0]
     st = ch.get("statistics", {})
-    uploads = ch["contentDetails"]["relatedPlaylists"]["uploads"]
+    uploads = ch.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
 
-    pl = youtube.playlistItems().list(
-        part="contentDetails", playlistId=uploads, maxResults=50
-    ).execute()
-    vids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+    vids = []
+    if uploads:
+        try:
+            pl = youtube.playlistItems().list(
+                part="contentDetails", playlistId=uploads, maxResults=50
+            ).execute()
+            vids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+        except HttpError:
+            vids = []  # uploads playlist missing/empty for a channel with no public videos
 
     recent = []
     if vids:
@@ -1796,8 +1810,8 @@ def compare_channels(channels: str) -> dict:
                 "recent_median_views": a["recent_median_views"],
                 "uploads_per_week_recent": a["uploads_per_week_recent"],
             })
-        except HTTPException as e:
-            rows.append({"channel": c, "error": e.detail})
+        except Exception as e:
+            rows.append({"channel": c, "error": getattr(e, "detail", str(e))})
 
     return {"count": len(rows), "channels": rows}
 
