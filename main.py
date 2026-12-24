@@ -3,6 +3,7 @@ import os
 import json
 import sqlite3
 import re
+import math
 import hmac
 import secrets
 import statistics
@@ -1667,6 +1668,138 @@ def estimate_earnings(
         "est_monthly_low_usd": round(v / 1000 * rpm_low, 2),
         "est_monthly_high_usd": round(v / 1000 * rpm_high, 2),
     }
+
+
+@mcp_server.tool()
+def keyword_score(keyword: str) -> dict:
+    """
+    A rough read on a YouTube keyword: autocomplete demand signals plus a
+    competition estimate from the current top results. Returns a 0-100 competition
+    score (heuristic) with the raw signals behind it. This is NOT an exact search
+    volume — YouTube publishes none; use it to compare terms. ~101 Data API units.
+    """
+    keyword = (keyword or "").strip()
+    if not keyword:
+        raise HTTPException(status_code=400, detail="keyword is required.")
+
+    try:
+        ideas = research_keywords(keyword).get("keywords", [])
+    except Exception:
+        ideas = []
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    sr = youtube.search().list(
+        part="snippet", q=keyword, type="video", order="relevance", maxResults=20
+    ).execute()
+    total_results = int(sr.get("pageInfo", {}).get("totalResults", 0))
+    ids = [it["id"]["videoId"] for it in sr.get("items", []) if it["id"].get("videoId")]
+
+    median_views = 0
+    recent_share = 0.0
+    if ids:
+        vs = youtube.videos().list(
+            part="snippet,statistics", id=",".join(ids)
+        ).execute().get("items", [])
+        views = [int(v.get("statistics", {}).get("viewCount", 0)) for v in vs]
+        median_views = int(statistics.median(views)) if views else 0
+        from datetime import datetime, timezone, timedelta
+        cutoff = datetime.now(timezone.utc) - timedelta(days=90)
+        recent = sum(
+            1 for v in vs
+            if datetime.fromisoformat(
+                v["snippet"]["publishedAt"].replace("Z", "+00:00")
+            ) >= cutoff
+        )
+        recent_share = round(recent / len(vs), 2) if vs else 0.0
+
+    # Competition rises with how big the top videos are (log of median views).
+    competition = min(100, round(math.log10(median_views + 1) * 14)) if median_views else 0
+    verdict = "Low" if competition < 40 else "Medium" if competition < 70 else "High"
+
+    return {
+        "keyword": keyword,
+        "autocomplete_ideas": len(ideas),
+        "sample_ideas": ideas[:10],
+        "competing_results_estimate": total_results,
+        "top_median_views": median_views,
+        "recent_share_90d": recent_share,
+        "competition_score": competition,
+        "competition": verdict,
+        "note": "Heuristic estimate. YouTube publishes no exact search volume; "
+                "compare terms against each other, not as absolute numbers.",
+    }
+
+
+@mcp_server.tool()
+def rank_check(keyword: str, video: str, max_results: int = 50) -> dict:
+    """
+    Find where a video ranks in YouTube search for a keyword (relevance order).
+    `video` is a video ID or URL. Checks the top `max_results` (max 50).
+    ~100 Data API units.
+    """
+    keyword = (keyword or "").strip()
+    if not keyword:
+        raise HTTPException(status_code=400, detail="keyword is required.")
+    vid = _video_id(video)
+    max_results = max(1, min(int(max_results), 50))
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    sr = youtube.search().list(
+        part="snippet", q=keyword, type="video", order="relevance", maxResults=max_results
+    ).execute()
+    items = sr.get("items", [])
+
+    for i, it in enumerate(items, 1):
+        if it["id"].get("videoId") == vid:
+            return {
+                "keyword": keyword,
+                "video_id": vid,
+                "rank": i,
+                "checked_top": len(items),
+                "title": it["snippet"]["title"],
+            }
+
+    return {
+        "keyword": keyword,
+        "video_id": vid,
+        "rank": None,
+        "checked_top": len(items),
+        "note": f"Not found in the top {len(items)} results.",
+    }
+
+
+@mcp_server.tool()
+def compare_channels(channels: str) -> dict:
+    """
+    Side-by-side overview of up to 5 channels. `channels` is a comma-separated list
+    of channel IDs (UC...) or handles (@name). ~3 Data API units per channel.
+    """
+    lst = [c.strip() for c in (channels or "").split(",") if c.strip()][:5]
+    if not lst:
+        raise HTTPException(status_code=400, detail="provide at least one channel ID or @handle.")
+
+    rows = []
+    for c in lst:
+        try:
+            a = audit_channel(c)
+            rows.append({
+                "channel": a["channel"],
+                "channel_id": a["channel_id"],
+                "subscribers": a["subscribers"],
+                "total_views": a["total_views"],
+                "total_videos": a["total_videos"],
+                "recent_avg_views": a["recent_avg_views"],
+                "recent_median_views": a["recent_median_views"],
+                "uploads_per_week_recent": a["uploads_per_week_recent"],
+            })
+        except HTTPException as e:
+            rows.append({"channel": c, "error": e.detail})
+
+    return {"count": len(rows), "channels": rows}
 
 
 # ============================================================
