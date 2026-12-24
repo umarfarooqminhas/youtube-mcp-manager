@@ -1816,6 +1816,188 @@ def compare_channels(channels: str) -> dict:
     return {"count": len(rows), "channels": rows}
 
 
+@mcp_server.tool()
+def score_title(title: str) -> dict:
+    """
+    Heuristic 0-100 score for a YouTube title, with specific notes on how to improve
+    it. No API quota. Judges length/truncation, numbers, power/curiosity words,
+    ALL-CAPS shouting, brackets and punctuation. A guide for comparing titles, not a
+    guarantee of clicks.
+    """
+    title = (title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="title is required.")
+
+    n = len(title)
+    words = title.split()
+    POWER = {
+        "how", "why", "best", "top", "new", "easy", "fast", "free", "secret",
+        "proven", "ultimate", "mistake", "mistakes", "stop", "never", "always",
+        "worst", "vs", "before", "after", "truth", "nobody", "everyone", "now",
+        "finally", "wrong", "real", "actually",
+    }
+
+    score = 50
+    notes = []
+
+    # Length — YouTube shows roughly 60 chars before truncating in many places.
+    if n <= 60:
+        score += 10
+    elif n <= 70:
+        notes.append(f"{n} chars — may truncate on some screens; aim for <=60.")
+    else:
+        score -= 10
+        notes.append(f"{n} chars — likely cut off in search/suggested; trim to <=60.")
+    if n < 20:
+        score -= 5
+        notes.append("Very short — add a hook or specifics.")
+
+    if re.search(r"\d", title):
+        score += 10
+    else:
+        notes.append("No number — specific numbers (3, 7, 2026) tend to lift clicks.")
+
+    hits = {w.strip(".,!?:\"'").lower() for w in words} & POWER
+    if hits:
+        score += min(15, 5 * len(hits))
+    else:
+        notes.append("No power/curiosity word (how, why, best, secret, mistake...).")
+
+    caps = [w for w in words if len(w) >= 3 and w.isupper()]
+    if len(caps) >= 3:
+        score -= 10
+        notes.append("Too many ALL-CAPS words — reads as spam; cap one for emphasis.")
+    elif caps:
+        score += 3
+
+    if re.search(r"[\(\[].+[\)\]]", title):
+        score += 5  # a bracketed context cue, e.g. (2026) or [Tutorial]
+    if "?" in title:
+        score += 3
+
+    score = max(0, min(100, score))
+    verdict = "Strong" if score >= 75 else "Okay" if score >= 55 else "Weak"
+    if not notes:
+        notes.append("Solid — test it against one alternative to be sure.")
+
+    return {"title": title, "length": n, "score": score, "verdict": verdict, "notes": notes}
+
+
+@mcp_server.tool()
+def best_time_to_post(channel: str) -> dict:
+    """
+    Which weekday and hour a channel's recent uploads performed best, from each
+    video's publish time (UTC) vs its views. `channel` is a channel ID (UC...) or a
+    handle (@name). Latest 50 uploads. A signal, not a rule — needs enough videos.
+    ~3 Data API units.
+    """
+    channel = (channel or "").strip()
+    if not channel:
+        raise HTTPException(status_code=400, detail="channel ID or @handle is required.")
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    if channel.startswith("UC") and " " not in channel:
+        meta = youtube.channels().list(part="contentDetails,snippet", id=channel).execute()
+    else:
+        handle = channel if channel.startswith("@") else "@" + channel
+        meta = youtube.channels().list(part="contentDetails,snippet", forHandle=handle).execute()
+
+    items = meta.get("items", [])
+    if not items:
+        raise HTTPException(status_code=404, detail="Channel not found.")
+
+    ch = items[0]
+    uploads = ch.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+    video_ids = []
+    if uploads:
+        try:
+            pl = youtube.playlistItems().list(
+                part="contentDetails", playlistId=uploads, maxResults=50
+            ).execute()
+            video_ids = [i["contentDetails"]["videoId"] for i in pl.get("items", [])]
+        except HttpError:
+            video_ids = []
+
+    stats = []
+    if video_ids:
+        stats = youtube.videos().list(
+            part="snippet,statistics", id=",".join(video_ids)
+        ).execute().get("items", [])
+
+    from datetime import datetime
+    DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    rows = []
+    for v in stats:
+        dt = datetime.fromisoformat(v["snippet"]["publishedAt"].replace("Z", "+00:00"))
+        rows.append({
+            "dow": dt.weekday(),
+            "hour": dt.hour,
+            "views": int(v.get("statistics", {}).get("viewCount", 0)),
+        })
+
+    if len(rows) < 5:
+        return {
+            "channel": ch["snippet"]["title"],
+            "videos_analyzed": len(rows),
+            "note": "Not enough recent uploads to judge timing (need 5+).",
+        }
+
+    def avg_by(key):
+        agg = {}
+        for r in rows:
+            agg.setdefault(r[key], []).append(r["views"])
+        return {k: round(statistics.mean(vs)) for k, vs in agg.items()}
+
+    by_day = avg_by("dow")
+    by_hour = avg_by("hour")
+    return {
+        "channel": ch["snippet"]["title"],
+        "videos_analyzed": len(rows),
+        "timezone": "UTC",
+        "best_day": DAYS[max(by_day, key=by_day.get)],
+        "best_hour_utc": max(by_hour, key=by_hour.get),
+        "avg_views_by_day": {DAYS[k]: by_day[k] for k in sorted(by_day)},
+        "avg_views_by_hour_utc": {k: by_hour[k] for k in sorted(by_hour)},
+        "note": "Based on publish time vs views of recent uploads (UTC). A signal, not a rule.",
+    }
+
+
+@mcp_server.tool()
+def video_comments(video: str, max_results: int = 20) -> dict:
+    """
+    Top comments on any public video, ordered by likes — useful for content ideas and
+    the questions an audience is asking. `video` is a video ID or URL. ~1-3 Data API
+    units.
+    """
+    vid = _video_id(video)
+    max_results = max(1, min(int(max_results), 50))
+
+    youtube = build(
+        "youtube", "v3", credentials=_any_credentials(), cache_discovery=False
+    )
+    try:
+        resp = youtube.commentThreads().list(
+            part="snippet", videoId=vid, maxResults=max_results,
+            order="relevance", textFormat="plainText",
+        ).execute()
+    except HttpError:
+        raise HTTPException(status_code=404, detail="Comments are disabled, or the video was not found.")
+
+    out = []
+    for it in resp.get("items", []):
+        c = it["snippet"]["topLevelComment"]["snippet"]
+        out.append({
+            "author": c.get("authorDisplayName"),
+            "text": c.get("textDisplay"),
+            "likes": int(c.get("likeCount", 0)),
+            "published_at": c.get("publishedAt"),
+        })
+    out.sort(key=lambda c: c["likes"], reverse=True)
+    return {"video_id": vid, "count": len(out), "comments": out}
+
+
 # ============================================================
 # COMMENT REPLY DRAFTING — NO PUBLISHING
 # ============================================================
