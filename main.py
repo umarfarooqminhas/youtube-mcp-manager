@@ -1,3 +1,4 @@
+import functools
 import html
 import os
 import json
@@ -24,6 +25,7 @@ from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
 APP_NAME = "YouTube MCP Manager"
@@ -49,7 +51,27 @@ MAX_THUMB_BYTES = 2 * 1024 * 1024  # YouTube custom thumbnail limit
 
 
 # MCP server
-mcp_server = MCPServer("YouTube MCP Manager")
+class ToolServer(MCPServer):
+    """MCPServer hides the text of any exception but ToolError, so pass ours through as one."""
+
+    def tool(self, *args, **kwargs):
+        register = super().tool(*args, **kwargs)
+
+        def decorator(fn):
+            @functools.wraps(fn)
+            def run(*a, **kw):
+                try:
+                    return fn(*a, **kw)
+                except HTTPException as exc:
+                    raise ToolError(exc.detail) from exc
+
+            register(run)
+            return fn
+
+        return decorator
+
+
+mcp_server = ToolServer("YouTube MCP Manager")
 
 
 @mcp_server.tool()
@@ -1841,16 +1863,15 @@ def score_title(title: str) -> dict:
     notes = []
 
     # Length — YouTube shows roughly 60 chars before truncating in many places.
-    if n <= 60:
+    if n < 20:
+        notes.append("Very short — add a hook or specifics.")
+    elif n <= 60:
         score += 10
     elif n <= 70:
         notes.append(f"{n} chars — may truncate on some screens; aim for <=60.")
     else:
         score -= 10
         notes.append(f"{n} chars — likely cut off in search/suggested; trim to <=60.")
-    if n < 20:
-        score -= 5
-        notes.append("Very short — add a hook or specifics.")
 
     if re.search(r"\d", title):
         score += 10
@@ -1944,23 +1965,32 @@ def best_time_to_post(channel: str) -> dict:
             "note": "Not enough recent uploads to judge timing (need 5+).",
         }
 
-    def avg_by(key):
+    def by(key):
         agg = {}
         for r in rows:
             agg.setdefault(r[key], []).append(r["views"])
-        return {k: round(statistics.mean(vs)) for k, vs in agg.items()}
+        return {
+            k: {"median_views": round(statistics.median(vs)), "videos": len(vs)}
+            for k, vs in sorted(agg.items())
+        }
 
-    by_day = avg_by("dow")
-    by_hour = avg_by("hour")
+    def best(slots):
+        # One hit video must not make a slot "best", so a slot needs 3+ videos.
+        ok = {k: v["median_views"] for k, v in slots.items() if v["videos"] >= 3}
+        return max(ok, key=ok.get) if ok else None
+
+    by_day = {DAYS[k]: v for k, v in by("dow").items()}
+    by_hour = by("hour")
     return {
         "channel": ch["snippet"]["title"],
         "videos_analyzed": len(rows),
         "timezone": "UTC",
-        "best_day": DAYS[max(by_day, key=by_day.get)],
-        "best_hour_utc": max(by_hour, key=by_hour.get),
-        "avg_views_by_day": {DAYS[k]: by_day[k] for k in sorted(by_day)},
-        "avg_views_by_hour_utc": {k: by_hour[k] for k in sorted(by_hour)},
-        "note": "Based on publish time vs views of recent uploads (UTC). A signal, not a rule.",
+        "best_day": best(by_day),
+        "best_hour_utc": best(by_hour),
+        "by_day": by_day,
+        "by_hour_utc": by_hour,
+        "note": "Median views by publish time (UTC). Only days/hours with 3+ videos can be "
+                "best; null means too little data. A signal, not a rule.",
     }
 
 
